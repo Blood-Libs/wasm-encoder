@@ -1,0 +1,908 @@
+/// Comprehensive unit tests for all 13 WebAssembly 2.0 Core Module sections,
+/// `TagSection`, `NameSection`, `ProducersSection`, `Function` local compression,
+/// full Wasm 2.0 instruction encodings (control, memory, bulk-memory, numeric,
+/// saturating trunc, sign-ext, reference, SIMD), and a structural binary verifier.
+namespace wasm_encoder
+
+priv fn assert_slice_eq(actual: [u8], expected: [u8]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0u64
+    while i < actual.len() {
+        assert actual[i] == expected[i]
+        i += 1u64
+    }
+}
+
+/// Minimal pure-Blood ULEB128 decoder that enforces canonical (non-overlong) encoding.
+priv fn read_canonical_u32(bytes: [u8], mut pos: u64) -> u32 {
+    let shift: u32 = 0u32
+    let acc: u32 = 0u32
+    let start: u64 = pos
+    while true {
+        assert pos < bytes.len()
+        let b: u8 = bytes[pos]
+        pos += 1u64
+        acc = acc | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            let consumed: u64 = pos - start
+            assert consumed == u32_leb_size(acc)
+            return acc
+        }
+        shift += 7u32
+        assert shift < 35u32
+    }
+    0u32
+}
+
+/// Structural WebAssembly 2.0 binary verifier for tests:
+/// verifies magic/version, canonical section ordering (with DataCount before Code),
+/// minimal LEB128 section lengths, exact CodeSection function body framing & lengths,
+/// and exact end-of-module alignment.
+priv fn verify_wasm_module_structure(wasm: [u8]) -> u32 {
+    assert wasm.len() >= 8u64
+    assert wasm[0u64] == 0x00u8 && wasm[1u64] == 0x61u8 && wasm[2u64] == 0x73u8 && wasm[3u64] == 0x6Du8
+    assert wasm[4u64] == 0x01u8 && wasm[5u64] == 0x00u8 && wasm[6u64] == 0x00u8 && wasm[7u64] == 0x00u8
+
+    let pos: u64 = 8u64
+    let last_order: u8 = 0u8
+    let section_count: u32 = 0u32
+    let func_count: u32 = 0u32
+    let code_count: u32 = 0u32
+    let data_count: u32 = 0u32
+    let has_data_count: bool = false
+    let actual_data_segs: u32 = 0u32
+
+    while pos < wasm.len() {
+        let sid: u8 = wasm[pos]
+        pos += 1u64
+        let slen: u32 = read_canonical_u32(wasm, mut pos)
+        let body_start: u64 = pos
+        let body_end: u64 = body_start + slen.to_u64()
+        assert body_end <= wasm.len()
+
+        // Canonical Wasm 2.0 + EH section order:
+        // Type(1) < Import(2) < Function(3) < Table(4) < Memory(5) < Tag(13) < Global(6)
+        // < Export(7) < Start(8) < Element(9) < DataCount(12) < Code(10) < Data(11)
+        if sid != 0u8 {
+            let ord: u8 = match sid {
+                1u8 => 1u8,
+                2u8 => 2u8,
+                3u8 => 3u8,
+                4u8 => 4u8,
+                5u8 => 5u8,
+                13u8 => 6u8,
+                6u8 => 7u8,
+                7u8 => 8u8,
+                8u8 => 9u8,
+                9u8 => 10u8,
+                12u8 => 11u8,
+                10u8 => 12u8,
+                11u8 => 13u8,
+                _ => 255u8,
+            }
+            assert ord != 255u8
+            assert ord > last_order
+            last_order = ord
+        }
+
+        let sp: u64 = body_start
+        if sid == 3u8 {
+            func_count = read_canonical_u32(wasm, mut sp)
+        } else if sid == 12u8 {
+            has_data_count = true
+            data_count = read_canonical_u32(wasm, mut sp)
+            assert sp == body_end
+        } else if sid == 10u8 {
+            code_count = read_canonical_u32(wasm, mut sp)
+            let fi: u32 = 0u32
+            while fi < code_count {
+                let blen: u32 = read_canonical_u32(wasm, mut sp)
+                assert blen >= 2u32
+                let bend: u64 = sp + blen.to_u64()
+                assert bend <= body_end
+                assert wasm[bend - 1u64] == 0x0Bu8
+                sp = bend
+                fi += 1u32
+            }
+            assert sp == body_end
+        } else if sid == 11u8 {
+            actual_data_segs = read_canonical_u32(wasm, mut sp)
+        }
+
+        pos = body_end
+        section_count += 1u32
+    }
+
+    assert pos == wasm.len()
+    assert func_count == code_count
+    if has_data_count {
+        assert data_count == actual_data_segs
+    }
+    section_count
+}
+
+test "empty_module_header_exact" {
+    let m: Module = Module.new()
+    assert m.len() == 8u64
+    assert_slice_eq(
+        m.as_slice(),
+        [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8],
+    )
+    let out: Vec<u8> = m.finish()
+    assert verify_wasm_module_structure(out.view_of()) == 0u32
+}
+
+test "minimal_add_module_byte_exact" {
+    // Matches the exact wasm-encoder crate doc example:
+    // (module (type (func (param i32 i32) (result i32))) (func (type 0) local.get 0 local.get 1 i32.add) (export "f" (func 0)))
+    let types: TypeSection = TypeSection.new()
+    types.function([.I32, .I32], [.I32])
+    assert types.len() == 1u32 && !types.is_empty()
+
+    let funcs: FunctionSection = FunctionSection.new()
+    funcs.function(0u32)
+
+    let exports: ExportSection = ExportSection.new()
+    exports.export("f", .Func, 0u32)
+
+    let f: Function = Function.empty()
+    f.local_get(0u32)
+    f.local_get(1u32)
+    f.i32_add()
+    f.end()
+
+    let code: CodeSection = CodeSection.new()
+    code.function(f)
+
+    let m: Module = Module.new()
+    m.type_section(types)
+    m.function_section(funcs)
+    m.export_section(exports)
+    m.code_section(code)
+
+    let wasm: Vec<u8> = m.finish()
+    assert_slice_eq(
+        wasm.view_of(),
+        [
+            0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+            // Type section: id=1, size=7, count=1, func(0x60), 2 params(i32, i32), 1 result(i32)
+            0x01u8, 0x07u8, 0x01u8, 0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+            // Function section: id=3, size=2, count=1, type_idx=0
+            0x03u8, 0x02u8, 0x01u8, 0x00u8,
+            // Export section: id=7, size=5, count=1, "f"(1, 0x66), kind=0, idx=0
+            0x07u8, 0x05u8, 0x01u8, 0x01u8, 0x66u8, 0x00u8, 0x00u8,
+            // Code section: id=10, size=9, count=1, body_len=7, 0 locals, local.get 0, local.get 1, i32.add, end
+            0x0Au8, 0x09u8, 0x01u8, 0x07u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8, 0x0Bu8,
+        ],
+    )
+    assert verify_wasm_module_structure(wasm.view_of()) == 4u32
+}
+
+test "function_local_run_length_compression_exact" {
+    // Matches wasm-encoder core/code.rs unit test `function_new_with_locals_test`:
+    // [I32, I32, I64, F32, F32, F32, I32, I64, I64] == [(2, I32), (1, I64), (3, F32), (1, I32), (2, I64)]
+    let f1: Function = Function.new_with_locals_types([
+        .I32, .I32, .I64, .F32, .F32, .F32, .I32, .I64, .I64,
+    ])
+    let f2: Function = Function.new([
+        (2u32, .I32), (1u32, .I64), (3u32, .F32), (1u32, .I32), (2u32, .I64),
+    ])
+    assert_slice_eq(f1.as_raw_body(), f2.as_raw_body())
+    assert_slice_eq(
+        f1.as_raw_body(),
+        [
+            5u8,
+            2u8, 0x7Fu8,
+            1u8, 0x7Eu8,
+            3u8, 0x7Du8,
+            1u8, 0x7Fu8,
+            2u8, 0x7Eu8,
+        ],
+    )
+
+    // Empty locals
+    let f_empty: Function = Function.new_with_locals_types([])
+    assert_slice_eq(f_empty.as_raw_body(), [0u8])
+}
+
+test "custom_section_byte_exact" {
+    // Matches wasm-encoder core/custom.rs test_custom_section
+    let cs: CustomSection = CustomSection.new("test", [11u8, 22u8, 33u8, 44u8])
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    cs.encode_into(mut out)
+    assert_slice_eq(
+        out.view_of(),
+        [0x00u8, 9u8, 4u8, 0x74u8, 0x65u8, 0x73u8, 0x74u8, 11u8, 22u8, 33u8, 44u8],
+    )
+}
+
+test "name_section_all_subsections_exact" {
+    let ns: NameSection = NameSection.new()
+    ns.module("mod0")
+
+    let fnames: NameMap = NameMap.new()
+    fnames.append(0u32, "add")
+    fnames.append(1u32, "mul")
+    ns.functions(fnames)
+
+    let l0: NameMap = NameMap.new()
+    l0.append(0u32, "a")
+    l0.append(1u32, "b")
+    let locals: IndirectNameMap = IndirectNameMap.new()
+    locals.append(0u32, l0)
+    ns.locals(locals)
+
+    let tnames: NameMap = NameMap.new()
+    tnames.append(0u32, "tbl0")
+    ns.tables(tnames)
+
+    let mnames: NameMap = NameMap.new()
+    mnames.append(0u32, "mem0")
+    ns.memories(mnames)
+
+    let gnames: NameMap = NameMap.new()
+    gnames.append(0u32, "g0")
+    ns.globals(gnames)
+
+    let dnames: NameMap = NameMap.new()
+    dnames.append(0u32, "rodata")
+    ns.data(dnames)
+
+    let m: Module = Module.new()
+    m.name_section(ns)
+    let wasm: Vec<u8> = m.finish()
+    assert verify_wasm_module_structure(wasm.view_of()) == 1u32
+    // Verify custom section header: id=0, name="name"
+    assert wasm[8u64] == 0x00u8
+    let p: u64 = 9u64
+    let slen: u32 = read_canonical_u32(wasm.view_of(), mut p)
+    assert p + slen.to_u64() == wasm.len()
+    assert wasm[p] == 4u8
+    assert wasm[p + 1u64] == 0x6Eu8 // 'n'
+    assert wasm[p + 2u64] == 0x61u8 // 'a'
+    assert wasm[p + 3u64] == 0x6Du8 // 'm'
+    assert wasm[p + 4u64] == 0x65u8 // 'e'
+    // First subsection id == 0 (module), payload len == 5, name len == 4, "mod0"
+    assert wasm[p + 5u64] == 0u8
+    assert wasm[p + 6u64] == 5u8
+    assert wasm[p + 7u64] == 4u8
+}
+
+test "producers_section_byte_exact" {
+    let pf: ProducersField = ProducersField.new()
+    pf.value("blood", "0.0.26")
+    let ps: ProducersSection = ProducersSection.new()
+    ps.field("processed-by", pf)
+
+    let m: Module = Module.new()
+    m.producers_section(ps)
+    let wasm: Vec<u8> = m.finish()
+    assert verify_wasm_module_structure(wasm.view_of()) == 1u32
+
+    // Verify exact payload: id=0, size, 9 "producers", 1 field, 12 "processed-by", 1 val, 5 "blood", 6 "0.0.26"
+    // payload = 1 + (1+12) + 1 + (1+5) + (1+6) = 28; total_size = 1 + 9 + 28 = 38
+    assert wasm[8u64] == 0x00u8
+    assert wasm[9u64] == 38u8
+    assert wasm[10u64] == 9u8
+    assert wasm[20u64] == 1u8
+    assert wasm[21u64] == 12u8
+    assert wasm.len() == 8u64 + 2u64 + 38u64
+}
+
+test "import_table_memory_global_tag_start_sections" {
+    let types: TypeSection = TypeSection.new()
+    types.function([.I32], [])
+    types.function([], [])
+
+    let imports: ImportSection = ImportSection.new()
+    imports.import("env", "log", .Function(0u32))
+    imports.import("env", "mem", .Memory(MemoryType.new(1u64, .Some(4u64))))
+    imports.import("env", "tbl", .Table(TableType.funcref(4u64, .Some(16u64))))
+    imports.import("env", "g", .Global(GlobalType.immutable(.I32)))
+    imports.import("env", "exn", .Tag(TagType.exception(0u32)))
+    assert imports.len() == 5u32
+
+    let funcs: FunctionSection = FunctionSection.new()
+    funcs.function(1u32)
+
+    let tables: TableSection = TableSection.new()
+    tables.table(TableType.funcref(2u64, .Some(8u64)))
+    tables.table_with_init(
+        TableType.funcref(1u64, .None),
+        ConstExpr.ref_null(HeapType.func()),
+    )
+
+    let mems: MemorySection = MemorySection.new()
+    mems.memory(MemoryType.from_limits(Limits.mem64(1u64, .Some(1024u64))))
+
+    let tags: TagSection = TagSection.new()
+    tags.tag(TagType.exception(0u32))
+
+    let globals: GlobalSection = GlobalSection.new()
+    globals.global(GlobalType.mutable_(.I64), ConstExpr.i64_const(999i64))
+
+    let exports: ExportSection = ExportSection.new()
+    exports.export("start_fn", .Func, 1u32)
+    exports.export("tbl1", .Table, 1u32)
+    exports.export("mem1", .Memory, 1u32)
+    exports.export("g1", .Global, 1u32)
+    exports.export("tag1", .Tag, 1u32)
+
+    let f: Function = Function.empty()
+    f.i32_const(7i32)
+    f.call(0u32)
+    f.end()
+    let code: CodeSection = CodeSection.new()
+    code.function(f)
+
+    let m: Module = Module.new()
+    m.type_section(types)
+    m.import_section(imports)
+    m.function_section(funcs)
+    m.table_section(tables)
+    m.memory_section(mems)
+    m.tag_section(tags)
+    m.global_section(globals)
+    m.export_section(exports)
+    m.start(1u32)
+    m.code_section(code)
+
+    let wasm: Vec<u8> = m.finish()
+    assert verify_wasm_module_structure(wasm.view_of()) == 10u32
+}
+
+test "element_section_all_modes_byte_exact" {
+    let elems: ElementSection = ElementSection.new()
+    // 1. Active MVP (table=None, funcs): 0x00, i32.const 0 end, vec [1, 2]
+    elems.active_functions(.None, ConstExpr.i32_const(0i32), [1u32, 2u32])
+    // 2. Active explicit table 0 (table=Some(0), funcs): 0x02, 0, i32.const 4 end, elemkind 0x00, vec [3]
+    elems.active_functions(.Some(0u32), ConstExpr.i32_const(4i32), [3u32])
+    // 3. Passive funcs: 0x01, elemkind 0x00, vec [0]
+    elems.passive_functions([0u32])
+    // 4. Declared funcs: 0x03, elemkind 0x00, vec [1]
+    elems.declared_functions([1u32])
+    // 5. Active funcref expressions (table=None): 0x04, i32.const 0 end, vec [ref.func 0 end]
+    elems.active_expressions(
+        .None,
+        ConstExpr.i32_const(0i32),
+        RefType.funcref(),
+        [ConstExpr.ref_func(0u32)],
+    )
+    // 6. Passive externref expressions: 0x05, 0x6F, vec [ref.null extern end]
+    elems.passive_expressions(
+        RefType.externref(),
+        [ConstExpr.ref_null(HeapType.extern_())],
+    )
+    // 7. Declared funcref expressions: 0x07, 0x70, vec [ref.func 2 end]
+    elems.declared_expressions(
+        RefType.funcref(),
+        [ConstExpr.ref_func(2u32)],
+    )
+    assert elems.len() == 7u32
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    elems.encode_into(mut out)
+    let raw: [u8] = out.view_of()
+    assert raw[0u64] == 9u8
+    let p: u64 = 1u64
+    let slen: u32 = read_canonical_u32(raw, mut p)
+    assert p + slen.to_u64() == raw.len()
+    assert raw[p] == 7u8
+    // Segment 0 starts with 0x00, 0x41, 0x00, 0x0B, 0x02, 0x01, 0x02
+    assert_slice_eq(
+        raw[p + 1u64..p + 8u64],
+        [0x00u8, 0x41u8, 0x00u8, 0x0Bu8, 0x02u8, 0x01u8, 0x02u8],
+    )
+    // Segment 1 starts with 0x02, 0x00, 0x41, 0x04, 0x0B, 0x00, 0x01, 0x03
+    assert_slice_eq(
+        raw[p + 8u64..p + 16u64],
+        [0x02u8, 0x00u8, 0x41u8, 0x04u8, 0x0Bu8, 0x00u8, 0x01u8, 0x03u8],
+    )
+}
+
+test "data_and_data_count_sections_byte_exact" {
+    let data: DataSection = DataSection.new()
+    // Active mem 0: 0x00, i32.const 16 end, len=3, "abc"
+    data.active(0u32, ConstExpr.i32_const(16i32), [0x61u8, 0x62u8, 0x63u8])
+    // Passive: 0x01, len=2, [0xDE, 0xAD]
+    data.passive([0xDEu8, 0xADu8])
+    // Active mem 2: 0x02, 0x02, i32.const 0 end, len=1, [0x42]
+    data.active(2u32, ConstExpr.i32_const(0i32), [0x42u8])
+    assert data.len() == 3u32
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    DataCountSection.new(3u32).encode_into(mut out)
+    assert_slice_eq(out.view_of(), [12u8, 1u8, 3u8])
+
+    out.clear()
+    data.encode_into(mut out)
+    assert_slice_eq(
+        out.view_of(),
+        [
+            11u8, 20u8, 3u8,
+            0x00u8, 0x41u8, 0x10u8, 0x0Bu8, 0x03u8, 0x61u8, 0x62u8, 0x63u8,
+            0x01u8, 0x02u8, 0xDEu8, 0xADu8,
+            0x02u8, 0x02u8, 0x41u8, 0x00u8, 0x0Bu8, 0x01u8, 0x42u8,
+        ],
+    )
+}
+
+test "br_table_and_call_indirect_and_tail_calls_exact" {
+    let f: Function = Function.empty()
+    f.br_table([0u32, 1u32, 2u32], 3u32)
+    f.call_indirect(5u32, 1u32)
+    f.return_call(4u32)
+    f.return_call_indirect(6u32, 2u32)
+    f.end()
+    assert_slice_eq(
+        f.as_raw_body(),
+        [
+            0x00u8, // 0 local groups
+            0x0Eu8, 0x03u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8, // br_table [0,1,2] 3
+            0x11u8, 0x05u8, 0x01u8, // call_indirect type=5 table=1
+            0x12u8, 0x04u8, // return_call 4
+            0x13u8, 0x06u8, 0x02u8, // return_call_indirect type=6 table=2
+            0x0Bu8,
+        ],
+    )
+}
+
+test "bulk_memory_table_sign_ext_and_trunc_sat_opcodes" {
+    let f: Function = Function.empty()
+    f.memory_init(0u32, 2u32)       // FC 08 02 00 (data_index=2, mem=0)
+    f.data_drop(2u32)               // FC 09 02
+    f.memory_copy(1u32, 0u32)       // FC 0A 01 00 (dst=1, src=0)
+    f.memory_fill(0u32)             // FC 0B 00
+    f.table_init(1u32, 3u32)        // FC 0C 03 01 (elem=3, table=1)
+    f.elem_drop(3u32)               // FC 0D 03
+    f.table_copy(1u32, 0u32)        // FC 0E 01 00 (dst=1, src=0)
+    f.table_grow(0u32)              // FC 0F 00
+    f.table_size(0u32)              // FC 10 00
+    f.table_fill(0u32)              // FC 11 00
+    f.i32_extend8_s()               // C0
+    f.i32_extend16_s()              // C1
+    f.i64_extend8_s()               // C2
+    f.i64_extend16_s()              // C3
+    f.i64_extend32_s()              // C4
+    f.i32_trunc_sat_f32_s()         // FC 00
+    f.i32_trunc_sat_f32_u()         // FC 01
+    f.i32_trunc_sat_f64_s()         // FC 02
+    f.i32_trunc_sat_f64_u()         // FC 03
+    f.i64_trunc_sat_f32_s()         // FC 04
+    f.i64_trunc_sat_f32_u()         // FC 05
+    f.i64_trunc_sat_f64_s()         // FC 06
+    f.i64_trunc_sat_f64_u()         // FC 07
+    f.end()
+
+    assert_slice_eq(
+        f.as_raw_body(),
+        [
+            0x00u8,
+            0xFCu8, 0x08u8, 0x02u8, 0x00u8,
+            0xFCu8, 0x09u8, 0x02u8,
+            0xFCu8, 0x0Au8, 0x01u8, 0x00u8,
+            0xFCu8, 0x0Bu8, 0x00u8,
+            0xFCu8, 0x0Cu8, 0x03u8, 0x01u8,
+            0xFCu8, 0x0Du8, 0x03u8,
+            0xFCu8, 0x0Eu8, 0x01u8, 0x00u8,
+            0xFCu8, 0x0Fu8, 0x00u8,
+            0xFCu8, 0x10u8, 0x00u8,
+            0xFCu8, 0x11u8, 0x00u8,
+            0xC0u8, 0xC1u8, 0xC2u8, 0xC3u8, 0xC4u8,
+            0xFCu8, 0x00u8, 0xFCu8, 0x01u8, 0xFCu8, 0x02u8, 0xFCu8, 0x03u8,
+            0xFCu8, 0x04u8, 0xFCu8, 0x05u8, 0xFCu8, 0x06u8, 0xFCu8, 0x07u8,
+            0x0Bu8,
+        ],
+    )
+}
+
+test "simd_v128_encoding_including_2byte_leb_opcodes" {
+    let f: Function = Function.empty()
+    f.v128_load(MemArg.new(0u64, 4u32))     // FD 00 04 00
+    f.v128_store(MemArg.new(16u64, 4u32))   // FD 0B 04 10
+    f.v128_const(V128Value.from_u64x2(0x0102u64, 0x0304u64)) // FD 0C + 16B
+    f.i8x16_swizzle()                       // FD 0E
+    f.i8x16_shuffle([
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    ])                                      // FD 0D + 16B
+    f.i32x4_splat()                         // FD 11
+    f.i32x4_extract_lane(2u8)               // FD 1B 02
+    f.i32x4_replace_lane(3u8)               // FD 1C 03
+    f.v128_not()                            // FD 4D
+    f.v128_and()                            // FD 4E
+    f.v128_or()                             // FD 50
+    f.v128_xor()                            // FD 51
+    // Opcodes >= 0x80 MUST use 2-byte ULEB128!
+    // i32x4.add (0xAE) -> FD AE 01
+    f.i32x4_add()
+    // i32x4.sub (0xB1) -> FD B1 01
+    f.i32x4_sub()
+    // i32x4.mul (0xB5) -> FD B5 01
+    f.i32x4_mul()
+    // f32x4.add (0xE4) -> FD E4 01
+    f.f32x4_add()
+    // f32x4.mul (0xE6) -> FD E6 01
+    f.f32x4_mul()
+    f.end()
+
+    let b: [u8] = f.as_raw_body()
+    // Verify the tail ends with the exact 2-byte ULEB128 SIMD arithmetic opcodes + 0x0B
+    let n: u64 = b.len()
+    assert_slice_eq(
+        b[n - 16u64..n],
+        [
+            0xFDu8, 0xAEu8, 0x01u8,
+            0xFDu8, 0xB1u8, 0x01u8,
+            0xFDu8, 0xB5u8, 0x01u8,
+            0xFDu8, 0xE4u8, 0x01u8,
+            0xFDu8, 0xE6u8, 0x01u8,
+            0x0Bu8,
+        ],
+    )
+}
+
+test "instruction_enum_matches_direct_methods" {
+    let f_direct: Function = Function.empty()
+    f_direct.block(.Result(.I32))
+    f_direct.i32_const(10i32)
+    f_direct.i32_const(20i32)
+    f_direct.i32_add()
+    f_direct.typed_select(.I32)
+    f_direct.ref_null(HeapType.func())
+    f_direct.ref_is_null()
+    f_direct.drop()
+    f_direct.i32_load(MemArg.with_memory(8u64, 2u32, 1u32))
+    f_direct.i32_store(MemArg.new(0u64, 2u32))
+    f_direct.end()
+    f_direct.end()
+
+    let f_enum: Function = Function.empty()
+    f_enum.instruction(.Block(.Result(.I32)))
+    f_enum.instruction(.I32Const(10i32))
+    f_enum.instruction(.I32Const(20i32))
+    f_enum.instruction(.I32Add)
+    f_enum.instruction(.TypedSelect(.I32))
+    f_enum.instruction(.RefNull(HeapType.func()))
+    f_enum.instruction(.RefIsNull)
+    f_enum.instruction(.Drop)
+    f_enum.instruction(.I32Load(MemArg.with_memory(8u64, 2u32, 1u32)))
+    f_enum.instruction(.I32Store(MemArg.new(0u64, 2u32)))
+    f_enum.instruction(.End)
+    f_enum.instruction(.End)
+
+    assert_slice_eq(f_direct.as_raw_body(), f_enum.as_raw_body())
+}
+
+test "complete_executable_wasm2_module_fib_hash_dispatch_data_names" {
+    // Full realistic WebAssembly 2.0 module:
+    // - 3 types: (i32)->(i32), (i32, i32)->(i32), ()->()
+    // - 3 functions: fib(n), hash_loop(ptr, len), dispatch(idx, x)
+    // - 1 funcref table + 1 memory + 1 mutable global
+    // - Active element segment + active & passive data segments + DataCount
+    // - Exports + NameSection + ProducersSection
+    let types: TypeSection = TypeSection.new()
+    types.func_type(FuncType.new([.I32], [.I32]))
+    types.func_type(FuncType.new([.I32, .I32], [.I32]))
+    types.function([], [])
+
+    let funcs: FunctionSection = FunctionSection.new()
+    funcs.function(0u32) // 0: fib
+    funcs.function(1u32) // 1: hash_loop
+    funcs.function(1u32) // 2: dispatch
+
+    let tables: TableSection = TableSection.new()
+    tables.table(TableType.funcref(4u64, .Some(4u64)))
+
+    let mems: MemorySection = MemorySection.new()
+    mems.memory(MemoryType.new(1u64, .Some(16u64)))
+
+    let globals: GlobalSection = GlobalSection.new()
+    globals.global(GlobalType.mutable_(.I32), ConstExpr.i32_const(0x811C_9DC5u32.to_i32()))
+
+    let exports: ExportSection = ExportSection.new()
+    exports.export("fib", .Func, 0u32)
+    exports.export("hash_loop", .Func, 1u32)
+    exports.export("dispatch", .Func, 2u32)
+    exports.export("memory", .Memory, 0u32)
+
+    let elems: ElementSection = ElementSection.new()
+    elems.active_functions(.None, ConstExpr.i32_const(0i32), [0u32])
+
+    // Function 0: iterative Fibonacci (param i32) (result i32)
+    let f0: Function = Function.new_with_locals_types([.I32, .I32, .I32])
+    f0.i32_const(0i32)
+    f0.local_set(1u32)
+    f0.i32_const(1i32)
+    f0.local_set(2u32)
+    f0.block(.Empty)
+    f0.loop_(.Empty)
+    f0.local_get(0u32)
+    f0.i32_eqz()
+    f0.br_if(1u32)
+    f0.local_get(1u32)
+    f0.local_get(2u32)
+    f0.i32_add()
+    f0.local_set(3u32)
+    f0.local_get(2u32)
+    f0.local_set(1u32)
+    f0.local_get(3u32)
+    f0.local_set(2u32)
+    f0.local_get(0u32)
+    f0.i32_const(1i32)
+    f0.i32_sub()
+    f0.local_set(0u32)
+    f0.br(0u32)
+    f0.end()
+    f0.end()
+    f0.local_get(1u32)
+    f0.end()
+
+    // Function 1: hash_loop over memory using global + loads + rotl + xor
+    let f1: Function = Function.new([(2u32, .I32)])
+    f1.global_get(0u32)
+    f1.local_set(2u32)
+    f1.i32_const(0i32)
+    f1.local_set(3u32)
+    f1.block(.Empty)
+    f1.loop_(.Empty)
+    f1.local_get(3u32)
+    f1.local_get(1u32)
+    f1.i32_ge_u()
+    f1.br_if(1u32)
+    f1.local_get(2u32)
+    f1.local_get(0u32)
+    f1.local_get(3u32)
+    f1.i32_add()
+    f1.i32_load8_u(MemArg.new(0u64, 0u32))
+    f1.i32_xor()
+    f1.i32_const(5i32)
+    f1.i32_rotl()
+    f1.local_set(2u32)
+    f1.local_get(3u32)
+    f1.i32_const(1i32)
+    f1.i32_add()
+    f1.local_set(3u32)
+    f1.br(0u32)
+    f1.end()
+    f1.end()
+    f1.local_get(2u32)
+    f1.end()
+
+    // Function 2: call_indirect dispatch + memory.init + data.drop
+    let f2: Function = Function.empty()
+    f2.i32_const(64i32)
+    f2.i32_const(0i32)
+    f2.i32_const(4i32)
+    f2.memory_init(0u32, 1u32)
+    f2.data_drop(1u32)
+    f2.local_get(1u32)
+    f2.local_get(0u32)
+    f2.call_indirect(0u32, 0u32)
+    f2.end()
+
+    let code: CodeSection = CodeSection.new()
+    code.function(f0)
+    code.function(f1)
+    code.function(f2)
+
+    let data: DataSection = DataSection.new()
+    data.active(0u32, ConstExpr.i32_const(0i32), [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8])
+    data.passive([0x01u8, 0x02u8, 0x03u8, 0x04u8])
+
+    let names: NameSection = NameSection.new()
+    names.module("complete_demo")
+    let fn_map: NameMap = NameMap.new()
+    fn_map.append(0u32, "fib")
+    fn_map.append(1u32, "hash_loop")
+    fn_map.append(2u32, "dispatch")
+    names.functions(fn_map)
+
+    let pf: ProducersField = ProducersField.new()
+    pf.value("wasm_encoder_blood", "0.1.0")
+    let producers: ProducersSection = ProducersSection.new()
+    producers.field("processed-by", pf)
+
+    let m: Module = Module.with_capacity(512u64)
+    m.type_section(types)
+    m.function_section(funcs)
+    m.table_section(tables)
+    m.memory_section(mems)
+    m.global_section(globals)
+    m.export_section(exports)
+    m.element_section(elems)
+    m.data_count(2u32)
+    m.code_section(code)
+    m.data_section(data)
+    m.name_section(names)
+    m.producers_section(producers)
+
+    let wasm: Vec<u8> = m.finish()
+    assert verify_wasm_module_structure(wasm.view_of()) == 12u32
+    assert wasm.len() > 200u64
+}
+
+test "all_numeric_and_conversion_opcodes_contiguous_coverage" {
+    // Emit every numeric opcode from 0x45 through 0xC4 in ascending order and verify byte-exactness
+    let f: Function = Function.empty()
+    f.i32_eqz(); f.i32_eq(); f.i32_ne(); f.i32_lt_s(); f.i32_lt_u(); f.i32_gt_s(); f.i32_gt_u()
+    f.i32_le_s(); f.i32_le_u(); f.i32_ge_s(); f.i32_ge_u()
+    f.i64_eqz(); f.i64_eq(); f.i64_ne(); f.i64_lt_s(); f.i64_lt_u(); f.i64_gt_s(); f.i64_gt_u()
+    f.i64_le_s(); f.i64_le_u(); f.i64_ge_s(); f.i64_ge_u()
+    f.f32_eq(); f.f32_ne(); f.f32_lt(); f.f32_gt(); f.f32_le(); f.f32_ge()
+    f.f64_eq(); f.f64_ne(); f.f64_lt(); f.f64_gt(); f.f64_le(); f.f64_ge()
+    f.i32_clz(); f.i32_ctz(); f.i32_popcnt(); f.i32_add(); f.i32_sub(); f.i32_mul()
+    f.i32_div_s(); f.i32_div_u(); f.i32_rem_s(); f.i32_rem_u(); f.i32_and(); f.i32_or()
+    f.i32_xor(); f.i32_shl(); f.i32_shr_s(); f.i32_shr_u(); f.i32_rotl(); f.i32_rotr()
+    f.i64_clz(); f.i64_ctz(); f.i64_popcnt(); f.i64_add(); f.i64_sub(); f.i64_mul()
+    f.i64_div_s(); f.i64_div_u(); f.i64_rem_s(); f.i64_rem_u(); f.i64_and(); f.i64_or()
+    f.i64_xor(); f.i64_shl(); f.i64_shr_s(); f.i64_shr_u(); f.i64_rotl(); f.i64_rotr()
+    f.f32_abs(); f.f32_neg(); f.f32_ceil(); f.f32_floor(); f.f32_trunc(); f.f32_nearest()
+    f.f32_sqrt(); f.f32_add(); f.f32_sub(); f.f32_mul(); f.f32_div(); f.f32_min()
+    f.f32_max(); f.f32_copysign()
+    f.f64_abs(); f.f64_neg(); f.f64_ceil(); f.f64_floor(); f.f64_trunc(); f.f64_nearest()
+    f.f64_sqrt(); f.f64_add(); f.f64_sub(); f.f64_mul(); f.f64_div(); f.f64_min()
+    f.f64_max(); f.f64_copysign()
+    f.i32_wrap_i64(); f.i32_trunc_f32_s(); f.i32_trunc_f32_u(); f.i32_trunc_f64_s(); f.i32_trunc_f64_u()
+    f.i64_extend_i32_s(); f.i64_extend_i32_u(); f.i64_trunc_f32_s(); f.i64_trunc_f32_u()
+    f.i64_trunc_f64_s(); f.i64_trunc_f64_u(); f.f32_convert_i32_s(); f.f32_convert_i32_u()
+    f.f32_convert_i64_s(); f.f32_convert_i64_u(); f.f32_demote_f64(); f.f64_convert_i32_s()
+    f.f64_convert_i32_u(); f.f64_convert_i64_s(); f.f64_convert_i64_u(); f.f64_promote_f32()
+    f.i32_reinterpret_f32(); f.i64_reinterpret_f64(); f.f32_reinterpret_i32(); f.f64_reinterpret_i64()
+    f.i32_extend8_s(); f.i32_extend16_s(); f.i64_extend8_s(); f.i64_extend16_s(); f.i64_extend32_s()
+
+    let body: [u8] = f.as_raw_body()
+    // 1 byte locals count (0) + (0xC4 - 0x45 + 1 = 128) contiguous opcodes
+    assert body.len() == 129u64
+    let i: u64 = 0u64
+    while i < 128u64 {
+        assert body[1u64 + i] == (0x45u64 + i).to_u8()
+        i += 1u64
+    }
+}
+
+test "all_23_memory_load_store_opcodes_contiguous" {
+    let m: MemArg = MemArg.new(0u64, 0u32)
+    let f: Function = Function.empty()
+    f.i32_load(m); f.i64_load(m); f.f32_load(m); f.f64_load(m)
+    f.i32_load8_s(m); f.i32_load8_u(m); f.i32_load16_s(m); f.i32_load16_u(m)
+    f.i64_load8_s(m); f.i64_load8_u(m); f.i64_load16_s(m); f.i64_load16_u(m)
+    f.i64_load32_s(m); f.i64_load32_u(m)
+    f.i32_store(m); f.i64_store(m); f.f32_store(m); f.f64_store(m)
+    f.i32_store8(m); f.i32_store16(m); f.i64_store8(m); f.i64_store16(m); f.i64_store32(m)
+
+    let body: [u8] = f.as_raw_body()
+    // 1 byte locals + 23 * 3 bytes (opcode + align=0 + offset=0) = 70 bytes
+    assert body.len() == 70u64
+    let i: u64 = 0u64
+    while i < 23u64 {
+        assert body[1u64 + i * 3u64] == (0x28u64 + i).to_u8()
+        assert body[1u64 + i * 3u64 + 1u64] == 0x00u8
+        assert body[1u64 + i * 3u64 + 2u64] == 0x00u8
+        i += 1u64
+    }
+}
+
+test "code_section_raw_matches_function_encode" {
+    let f: Function = Function.new([(1u32, .I32), (1u32, .F32)])
+    f.end()
+
+    let c1: CodeSection = CodeSection.new()
+    c1.function(f)
+
+    let raw_body: Vec<u8> = f.into_raw_body()
+    let c2: CodeSection = CodeSection.new()
+    c2.raw(raw_body.view_of())
+
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    c1.encode_into(mut b1)
+    c2.encode_into(mut b2)
+    assert_slice_eq(b1.view_of(), b2.view_of())
+}
+
+test "table64_shared_global_and_raw_custom_helpers" {
+    let tables: TableSection = TableSection.new()
+    tables.table(TableType {
+        element_type: RefType.externref(),
+        minimum: 16u64,
+        maximum: .Some(64u64),
+        table64: true,
+        shared: true,
+    })
+    let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+    tables.encode_into(mut tb)
+    // id=4, size=5, count=1, externref=0x6F, flags=(max|shared|table64)=0x07, min=16, max=64
+    assert_slice_eq(tb.view_of(), [4u8, 5u8, 1u8, 0x6Fu8, 0x07u8, 16u8, 64u8])
+
+    let globals: GlobalSection = GlobalSection.new()
+    globals.global(
+        GlobalType { val_type: .I32, mutable: true, shared: true },
+        ConstExpr.i32_const(5i32),
+    )
+    let gb: std.bytes.Bytes = std.bytes.Bytes.new()
+    globals.encode_into(mut gb)
+    // id=6, size=6, count=1, i32=0x7F, flags=(mut|shared)=0x03, i32.const 5 end
+    assert_slice_eq(gb.view_of(), [6u8, 6u8, 1u8, 0x7Fu8, 0x03u8, 0x41u8, 0x05u8, 0x0Bu8])
+
+    let m: Module = Module.new()
+    m.custom("meta", [0xCAu8, 0xFEu8])
+    m.custom_bytes("raw", [0x01u8])
+    m.raw_section(.DataCount, [0x00u8])
+    assert verify_wasm_module_structure(m.as_slice()) == 3u32
+}
+
+test "name_section_extended_subsections_and_raw" {
+    let ns: NameSection = NameSection.new()
+    ns.module_bytes("ext_mod")
+
+    let lbl_inner: NameMap = NameMap.new()
+    lbl_inner.append_bytes(0u32, "L0")
+    let lbls: IndirectNameMap = IndirectNameMap.new()
+    lbls.append(0u32, lbl_inner)
+    ns.labels(lbls)
+
+    let tys: NameMap = NameMap.new()
+    tys.append(0u32, "t0")
+    ns.types(tys)
+
+    let el: NameMap = NameMap.new()
+    el.append(0u32, "e0")
+    ns.elements(el)
+
+    let fld_inner: NameMap = NameMap.new()
+    fld_inner.append(0u32, "x")
+    let flds: IndirectNameMap = IndirectNameMap.new()
+    flds.append(0u32, fld_inner)
+    ns.fields(flds)
+
+    let tgs: NameMap = NameMap.new()
+    tgs.append(0u32, "err")
+    ns.tags(tgs)
+
+    ns.raw(99u8, [0xAAu8, 0xBBu8])
+
+    let m: Module = Module.new()
+    m.name_section(ns)
+    assert verify_wasm_module_structure(m.as_slice()) == 1u32
+    assert m.len() > 50u64
+}
+
+test "simd_load_splat_zero_and_all_lane_extract_replace" {
+    let ma: MemArg = MemArg.new(4u64, 2u32)
+    let f: Function = Function.empty()
+    f.v128_load8x8_s(ma)
+    f.v128_load8x8_u(ma)
+    f.v128_load16x4_s(ma)
+    f.v128_load16x4_u(ma)
+    f.v128_load32x2_s(ma)
+    f.v128_load32x2_u(ma)
+    f.v128_load8_splat(ma)
+    f.v128_load16_splat(ma)
+    f.v128_load32_splat(ma)
+    f.v128_load64_splat(ma)
+    f.v128_load32_zero(ma)
+    f.v128_load64_zero(ma)
+    f.i8x16_splat(); f.i16x8_splat(); f.i64x2_splat(); f.f32x4_splat(); f.f64x2_splat()
+    f.i8x16_extract_lane_s(15u8); f.i8x16_extract_lane_u(0u8); f.i8x16_replace_lane(7u8)
+    f.i16x8_extract_lane_s(7u8); f.i16x8_extract_lane_u(1u8); f.i16x8_replace_lane(3u8)
+    f.i64x2_extract_lane(1u8); f.i64x2_replace_lane(0u8)
+    f.f32x4_extract_lane(3u8); f.f32x4_replace_lane(2u8)
+    f.f64x2_extract_lane(1u8); f.f64x2_replace_lane(0u8)
+    f.v128_andnot(); f.v128_bitselect(); f.v128_any_true()
+    f.i8x16_add(); f.i8x16_sub()
+    f.i16x8_add(); f.i16x8_sub(); f.i16x8_mul()
+    f.i32x4_abs(); f.i32x4_neg(); f.i32x4_shl(); f.i32x4_shr_s(); f.i32x4_shr_u()
+    f.i32x4_min_s(); f.i32x4_min_u(); f.i32x4_max_s(); f.i32x4_max_u()
+    f.i64x2_add(); f.i64x2_sub(); f.i64x2_mul()
+    f.f32x4_abs(); f.f32x4_neg(); f.f32x4_sqrt(); f.f32x4_sub(); f.f32x4_div()
+    f.f32x4_min(); f.f32x4_max()
+    f.f64x2_add(); f.f64x2_sub(); f.f64x2_mul(); f.f64x2_div()
+    f.end()
+
+    let body: [u8] = f.as_raw_body()
+    assert body[0u64] == 0u8
+    assert body[body.len() - 1u64] == 0x0Bu8
+    // Verify f64x2.div (0xF3 -> FD F3 01) right before end (0x0B)
+    assert_slice_eq(body[body.len() - 4u64..body.len()], [0xFDu8, 0xF3u8, 0x01u8, 0x0Bu8])
+}

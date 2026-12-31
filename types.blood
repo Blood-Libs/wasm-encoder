@@ -1,0 +1,934 @@
+/// WebAssembly 2.0 value types, reference types, block types, limits, entity descriptors,
+/// memory immediates (`MemArg`), and constant expressions (`ConstExpr`).
+///
+/// Binary encodings match `bytecodealliance/wasm-tools` `wasm-encoder` v0.264.0 byte-for-byte.
+namespace wasm_encoder
+
+/// Abstract heap type for reference types (`0x68..=0x75`).
+@derive(Copy, Eq, Show)
+pub enum AbstractHeapType {
+    /// Function reference (`func`, `0x70`).
+    Func
+    /// External host reference (`extern`, `0x6F`).
+    Extern
+    /// Top internal type (`any`, `0x6E`).
+    Any
+    /// Bottom internal type (`none`, `0x71`).
+    None
+    /// Bottom external type (`noextern`, `0x72`).
+    NoExtern
+    /// Bottom function type (`nofunc`, `0x73`).
+    NoFunc
+    /// Comparable reference (`eq`, `0x6D`).
+    Eq
+    /// Struct reference (`struct`, `0x6B`).
+    Struct
+    /// Array reference (`array`, `0x6A`).
+    Array
+    /// Unboxed 31-bit integer (`i31`, `0x6C`).
+    I31
+    /// Exception reference (`exn`, `0x69`).
+    Exn
+    /// Bottom exception type (`noexn`, `0x74`).
+    NoExn
+}
+
+/// Convert an `AbstractHeapType` to its wire byte.
+@inline(always)
+pub fn AbstractHeapType.to_u8(ty: AbstractHeapType) -> u8 {
+    match ty {
+        .Func => 0x70u8,
+        .Extern => 0x6Fu8,
+        .Any => 0x6Eu8,
+        .None => 0x71u8,
+        .NoExtern => 0x72u8,
+        .NoFunc => 0x73u8,
+        .Eq => 0x6Du8,
+        .Struct => 0x6Bu8,
+        .Array => 0x6Au8,
+        .I31 => 0x6Cu8,
+        .Exn => 0x69u8,
+        .NoExn => 0x74u8,
+    }
+}
+
+/// Encode an `AbstractHeapType` into `out`.
+@inline(always)
+pub fn AbstractHeapType.encode_into(ty: AbstractHeapType, mut out: std.bytes.Bytes) {
+    out.push_byte(ty.to_u8())
+}
+
+/// WebAssembly heap type (abstract, concrete type index, or exact type index).
+@derive(Copy, Eq, Show)
+pub enum HeapType {
+    /// Abstract heap type, optionally shared.
+    Abstract { pub shared: bool, pub ty: AbstractHeapType }
+    /// Concrete module-defined type index (encoded as signed `s33`).
+    Concrete(u32)
+    /// Exact type index (`0x62` + `u32`).
+    Exact(u32)
+}
+
+/// Construct the unshared `func` abstract heap type.
+@inline(always)
+pub fn HeapType.func() -> HeapType {
+    .Abstract { shared: false, ty: .Func }
+}
+
+/// Construct the unshared `extern` abstract heap type.
+@inline(always)
+pub fn HeapType.extern_() -> HeapType {
+    .Abstract { shared: false, ty: .Extern }
+}
+
+/// Construct the unshared `any` abstract heap type.
+@inline(always)
+pub fn HeapType.any() -> HeapType {
+    .Abstract { shared: false, ty: .Any }
+}
+
+/// Construct the unshared `exn` abstract heap type.
+@inline(always)
+pub fn HeapType.exn() -> HeapType {
+    .Abstract { shared: false, ty: .Exn }
+}
+
+/// Construct a concrete heap type referencing type index `idx`.
+@inline(always)
+pub fn HeapType.concrete(idx: u32) -> HeapType {
+    .Concrete(idx)
+}
+
+/// Encode a `HeapType` into `out`.
+@inline(always)
+pub fn HeapType.encode_into(ht: HeapType, mut out: std.bytes.Bytes) {
+    match ht {
+        .Abstract { shared, ty } => {
+            if shared {
+                out.push_byte(0x65u8)
+            }
+            out.push_byte(ty.to_u8())
+        },
+        .Concrete(idx) => encode_s33(mut out, idx.to_i64()),
+        .Exact(idx) => {
+            out.push_byte(0x62u8)
+            encode_u32(mut out, idx)
+        },
+    }
+}
+
+/// WebAssembly reference type (`nullable` + `heap_type`).
+@derive(Copy, Eq, Show)
+pub struct RefType {
+    /// Whether `ref.null` is inhabited by this reference type.
+    pub nullable: bool
+    /// Target heap type.
+    pub heap_type: HeapType
+}
+
+/// Construct a `RefType` from nullability and heap type.
+@inline(always)
+pub fn RefType.new(nullable: bool, heap_type: HeapType) -> RefType {
+    RefType { nullable, heap_type }
+}
+
+/// Standard `funcref` (`0x70`).
+@inline(always)
+pub fn RefType.funcref() -> RefType {
+    RefType { nullable: true, heap_type: HeapType.func() }
+}
+
+/// Standard `externref` (`0x6F`).
+@inline(always)
+pub fn RefType.externref() -> RefType {
+    RefType { nullable: true, heap_type: HeapType.extern_() }
+}
+
+/// Standard `anyref` (`0x6E`).
+@inline(always)
+pub fn RefType.anyref() -> RefType {
+    RefType { nullable: true, heap_type: HeapType.any() }
+}
+
+/// Standard `exnref` (`0x69`).
+@inline(always)
+pub fn RefType.exnref() -> RefType {
+    RefType { nullable: true, heap_type: HeapType.exn() }
+}
+
+/// Return true if this `RefType` is canonical nullable unshared `funcref`.
+@inline(always)
+pub fn RefType.is_funcref(rt: RefType) -> bool {
+    rt.nullable && rt.heap_type == HeapType.func()
+}
+
+/// Encode a `RefType` into `out` using WebAssembly short form for nullable abstract heap types.
+@inline(always)
+pub fn RefType.encode_into(rt: RefType, mut out: std.bytes.Bytes) {
+    if rt.nullable {
+        match rt.heap_type {
+            .Abstract { shared, ty } => {
+                if shared {
+                    out.push_byte(0x65u8)
+                }
+                out.push_byte(ty.to_u8())
+            },
+            _ => {
+                out.push_byte(0x63u8)
+                rt.heap_type.encode_into(mut out)
+            },
+        }
+    } else {
+        out.push_byte(0x64u8)
+        rt.heap_type.encode_into(mut out)
+    }
+}
+
+/// WebAssembly 2.0 core value type.
+@derive(Copy, Eq, Show)
+pub enum ValType {
+    /// 32-bit integer (`0x7F`).
+    I32
+    /// 64-bit integer (`0x7E`).
+    I64
+    /// 32-bit IEEE-754 float (`0x7D`).
+    F32
+    /// 64-bit IEEE-754 float (`0x7C`).
+    F64
+    /// 128-bit SIMD vector (`0x7B`).
+    V128
+    /// Function reference shorthand (`0x70`).
+    FuncRef
+    /// External reference shorthand (`0x6F`).
+    ExternRef
+    /// General typed reference (`RefType`).
+    Ref(RefType)
+}
+
+/// Return true if this value type is a numeric scalar (`i32`, `i64`, `f32`, `f64`).
+@inline(always)
+pub fn ValType.is_numeric(vt: ValType) -> bool {
+    match vt {
+        .I32 | .I64 | .F32 | .F64 => true,
+        _ => false,
+    }
+}
+
+/// Return true if this value type is a reference type (`funcref`, `externref`, or `Ref(...)`).
+@inline(always)
+pub fn ValType.is_reference(vt: ValType) -> bool {
+    match vt {
+        .FuncRef | .ExternRef | .Ref(_) => true,
+        _ => false,
+    }
+}
+
+/// Encode a `ValType` into `out`.
+@inline(always)
+pub fn ValType.encode_into(vt: ValType, mut out: std.bytes.Bytes) {
+    match vt {
+        .I32 => out.push_byte(0x7Fu8),
+        .I64 => out.push_byte(0x7Eu8),
+        .F32 => out.push_byte(0x7Du8),
+        .F64 => out.push_byte(0x7Cu8),
+        .V128 => out.push_byte(0x7Bu8),
+        .FuncRef => out.push_byte(0x70u8),
+        .ExternRef => out.push_byte(0x6Fu8),
+        .Ref(rt) => rt.encode_into(mut out),
+    }
+}
+
+/// Function signature `(params -> results)` for `TypeSection`.
+pub struct FuncType {
+    /// Parameter value types.
+    pub params: Vec<ValType>
+    /// Result value types.
+    pub results: Vec<ValType>
+}
+
+/// Create a `FuncType` from borrowed `params` and `results` slices.
+pub fn FuncType.new(params: [ValType], results: [ValType]) -> FuncType {
+    let ps: Vec<ValType> = Vec.with_capacity<ValType>(params.len())
+    let i: u64 = 0u64
+    while i < params.len() {
+        ps.push(params[i])
+        i += 1u64
+    }
+    let rs: Vec<ValType> = Vec.with_capacity<ValType>(results.len())
+    let j: u64 = 0u64
+    while j < results.len() {
+        rs.push(results[j])
+        j += 1u64
+    }
+    FuncType { params: ps, results: rs }
+}
+
+/// Block signature immediate for `block`, `loop`, and `if`.
+@derive(Copy, Eq, Show)
+pub enum BlockType {
+    /// Empty result `[] -> []` (`0x40`).
+    Empty
+    /// Single value result `[] -> [ValType]`.
+    Result(ValType)
+    /// Multi-value or parameterized block referencing type index `n` (encoded as `s33`).
+    FunctionType(u32)
+}
+
+/// Encode a `BlockType` into `out`.
+@inline(always)
+pub fn BlockType.encode_into(bt: BlockType, mut out: std.bytes.Bytes) {
+    match bt {
+        .Empty => out.push_byte(0x40u8),
+        .Result(vt) => vt.encode_into(mut out),
+        .FunctionType(idx) => encode_s33(mut out, idx.to_i64()),
+    }
+}
+
+/// Size limits for WebAssembly memories and tables (32-bit, `memory64`, `shared`, and custom page sizes).
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Minimum size (in pages for memories, in elements for tables).
+    pub minimum: u64
+    /// Optional maximum size.
+    pub maximum: Option<u64>
+    /// Whether 64-bit addressing (`memory64` / `table64`) is enabled (`flag 0x04`).
+    pub memory64: bool
+    /// Whether the memory or table is shared (`flag 0x02`).
+    pub shared: bool
+    /// Optional custom page size exponent `log2(page_bytes)` (`flag 0x08`, memories only).
+    pub page_size_log2: Option<u32>
+}
+
+/// Construct unbounded 32-bit unshared limits with `minimum`.
+@inline(always)
+pub fn Limits.new(minimum: u64) -> Limits {
+    Limits {
+        minimum,
+        maximum: .None,
+        memory64: false,
+        shared: false,
+        page_size_log2: .None,
+    }
+}
+
+/// Construct bounded 32-bit unshared limits `[minimum, maximum]`.
+@inline(always)
+pub fn Limits.bounded(minimum: u64, maximum: u64) -> Limits {
+    Limits {
+        minimum,
+        maximum: .Some(maximum),
+        memory64: false,
+        shared: false,
+        page_size_log2: .None,
+    }
+}
+
+/// Construct 64-bit (`memory64` / `table64`) limits.
+@inline(always)
+pub fn Limits.mem64(minimum: u64, maximum: Option<u64>) -> Limits {
+    Limits {
+        minimum,
+        maximum,
+        memory64: true,
+        shared: false,
+        page_size_log2: .None,
+    }
+}
+
+/// Construct shared 32-bit limits (requires a `maximum`).
+@inline(always)
+pub fn Limits.shared_bounded(minimum: u64, maximum: u64) -> Limits {
+    Limits {
+        minimum,
+        maximum: .Some(maximum),
+        memory64: false,
+        shared: true,
+        page_size_log2: .None,
+    }
+}
+
+/// Encode `Limits` flags, `minimum`, optional `maximum`, and optional `page_size_log2` into `out`.
+@inline(always)
+pub fn Limits.encode_into(lim: Limits, mut out: std.bytes.Bytes) {
+    let flags: u8 = 0u8
+    if lim.maximum is .Some(_) {
+        flags |= 0x01u8
+    }
+    if lim.shared {
+        flags |= 0x02u8
+    }
+    if lim.memory64 {
+        flags |= 0x04u8
+    }
+    if lim.page_size_log2 is .Some(_) {
+        flags |= 0x08u8
+    }
+    out.push_byte(flags)
+    encode_u64(mut out, lim.minimum)
+    if lim.maximum is .Some(mx) {
+        encode_u64(mut out, mx)
+    }
+    if lim.page_size_log2 is .Some(ps) {
+        encode_u32(mut out, ps)
+    }
+}
+
+/// Table type descriptor (`element_type` + `Limits`).
+@derive(Copy, Eq, Show)
+pub struct TableType {
+    /// Reference type stored in table entries.
+    pub element_type: RefType
+    /// Minimum table size in elements.
+    pub minimum: u64
+    /// Optional maximum table size in elements.
+    pub maximum: Option<u64>
+    /// Whether 64-bit table indexing is enabled.
+    pub table64: bool
+    /// Whether the table is shared.
+    pub shared: bool
+}
+
+/// Construct a 32-bit unshared `funcref` table type.
+@inline(always)
+pub fn TableType.funcref(minimum: u64, maximum: Option<u64>) -> TableType {
+    TableType {
+        element_type: RefType.funcref(),
+        minimum,
+        maximum,
+        table64: false,
+        shared: false,
+    }
+}
+
+/// Construct a `TableType` from `element_type` and `Limits`.
+@inline(always)
+pub fn TableType.from_limits(element_type: RefType, limits: Limits) -> TableType {
+    TableType {
+        element_type,
+        minimum: limits.minimum,
+        maximum: limits.maximum,
+        table64: limits.memory64,
+        shared: limits.shared,
+    }
+}
+
+/// Encode a `TableType` into `out`.
+@inline(always)
+pub fn TableType.encode_into(tt: TableType, mut out: std.bytes.Bytes) {
+    tt.element_type.encode_into(mut out)
+    let flags: u8 = 0u8
+    if tt.maximum is .Some(_) {
+        flags |= 0x01u8
+    }
+    if tt.shared {
+        flags |= 0x02u8
+    }
+    if tt.table64 {
+        flags |= 0x04u8
+    }
+    out.push_byte(flags)
+    encode_u64(mut out, tt.minimum)
+    if tt.maximum is .Some(mx) {
+        encode_u64(mut out, mx)
+    }
+}
+
+/// Linear memory type descriptor.
+@derive(Copy, Eq, Show)
+pub struct MemoryType {
+    /// Minimum size in pages.
+    pub minimum: u64
+    /// Optional maximum size in pages.
+    pub maximum: Option<u64>
+    /// Whether 64-bit memory addressing (`memory64`) is enabled.
+    pub memory64: bool
+    /// Whether the memory is shared (threads proposal).
+    pub shared: bool
+    /// Optional custom page size `log2` exponent.
+    pub page_size_log2: Option<u32>
+}
+
+/// Construct a standard 32-bit unshared 64 KiB-page `MemoryType`.
+@inline(always)
+pub fn MemoryType.new(minimum: u64, maximum: Option<u64>) -> MemoryType {
+    MemoryType {
+        minimum,
+        maximum,
+        memory64: false,
+        shared: false,
+        page_size_log2: .None,
+    }
+}
+
+/// Construct a `MemoryType` from `Limits`.
+@inline(always)
+pub fn MemoryType.from_limits(limits: Limits) -> MemoryType {
+    MemoryType {
+        minimum: limits.minimum,
+        maximum: limits.maximum,
+        memory64: limits.memory64,
+        shared: limits.shared,
+        page_size_log2: limits.page_size_log2,
+    }
+}
+
+/// Encode a `MemoryType` into `out`.
+@inline(always)
+pub fn MemoryType.encode_into(mt: MemoryType, mut out: std.bytes.Bytes) {
+    let flags: u8 = 0u8
+    if mt.maximum is .Some(_) {
+        flags |= 0x01u8
+    }
+    if mt.shared {
+        flags |= 0x02u8
+    }
+    if mt.memory64 {
+        flags |= 0x04u8
+    }
+    if mt.page_size_log2 is .Some(_) {
+        flags |= 0x08u8
+    }
+    out.push_byte(flags)
+    encode_u64(mut out, mt.minimum)
+    if mt.maximum is .Some(mx) {
+        encode_u64(mut out, mx)
+    }
+    if mt.page_size_log2 is .Some(ps) {
+        encode_u32(mut out, ps)
+    }
+}
+
+/// Global variable type descriptor.
+@derive(Copy, Eq, Show)
+pub struct GlobalType {
+    /// Value type stored by the global.
+    pub val_type: ValType
+    /// Whether the global can be mutated via `global.set`.
+    pub mutable: bool
+    /// Whether the global is shared (shared-everything-threads proposal).
+    pub shared: bool
+}
+
+/// Construct an immutable, unshared `GlobalType`.
+@inline(always)
+pub fn GlobalType.immutable(val_type: ValType) -> GlobalType {
+    GlobalType { val_type, mutable: false, shared: false }
+}
+
+/// Construct a mutable, unshared `GlobalType`.
+@inline(always)
+pub fn GlobalType.mutable_(val_type: ValType) -> GlobalType {
+    GlobalType { val_type, mutable: true, shared: false }
+}
+
+/// Encode a `GlobalType` into `out`.
+@inline(always)
+pub fn GlobalType.encode_into(gt: GlobalType, mut out: std.bytes.Bytes) {
+    gt.val_type.encode_into(mut out)
+    let flags: u8 = 0u8
+    if gt.mutable {
+        flags |= 0x01u8
+    }
+    if gt.shared {
+        flags |= 0x02u8
+    }
+    out.push_byte(flags)
+}
+
+/// Tag kind (Exception Handling proposal).
+@derive(Copy, Eq, Show)
+pub enum TagKind {
+    /// Exception tag (`0x00`).
+    Exception
+}
+
+/// Tag type descriptor (`kind` + `func_type_idx`).
+@derive(Copy, Eq, Show)
+pub struct TagType {
+    /// Kind of tag (`TagKind.Exception`).
+    pub kind: TagKind
+    /// Index into the module's `TypeSection` specifying tag parameter types.
+    pub func_type_idx: u32
+}
+
+/// Construct an exception `TagType` referencing `func_type_idx`.
+@inline(always)
+pub fn TagType.exception(func_type_idx: u32) -> TagType {
+    TagType { kind: .Exception, func_type_idx }
+}
+
+/// Encode a `TagType` into `out`.
+@inline(always)
+pub fn TagType.encode_into(tt: TagType, mut out: std.bytes.Bytes) {
+    let kind_byte: u8 = match tt.kind {
+        .Exception => 0x00u8,
+    }
+    out.push_byte(kind_byte)
+    encode_u32(mut out, tt.func_type_idx)
+}
+
+/// External entity type descriptor for `ImportSection`.
+@derive(Copy, Eq, Show)
+pub enum EntityType {
+    /// Function import by type index (`0x00`).
+    Function(u32)
+    /// Table import (`0x01`).
+    Table(TableType)
+    /// Memory import (`0x02`).
+    Memory(MemoryType)
+    /// Global import (`0x03`).
+    Global(GlobalType)
+    /// Tag import (`0x04`, Exception Handling).
+    Tag(TagType)
+}
+
+/// Encode an `EntityType` into `out`.
+@inline(always)
+pub fn EntityType.encode_into(et: EntityType, mut out: std.bytes.Bytes) {
+    match et {
+        .Function(idx) => {
+            out.push_byte(0x00u8)
+            encode_u32(mut out, idx)
+        },
+        .Table(tt) => {
+            out.push_byte(0x01u8)
+            tt.encode_into(mut out)
+        },
+        .Memory(mt) => {
+            out.push_byte(0x02u8)
+            mt.encode_into(mut out)
+        },
+        .Global(gt) => {
+            out.push_byte(0x03u8)
+            gt.encode_into(mut out)
+        },
+        .Tag(tag) => {
+            out.push_byte(0x04u8)
+            tag.encode_into(mut out)
+        },
+    }
+}
+
+/// Export kind tag (`0x00..=0x04`) for `ExportSection`.
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    /// Exported function (`0x00`).
+    Func
+    /// Exported table (`0x01`).
+    Table
+    /// Exported memory (`0x02`).
+    Memory
+    /// Exported global (`0x03`).
+    Global
+    /// Exported tag (`0x04`, Exception Handling).
+    Tag
+}
+
+/// Convert an `ExportKind` to its wire byte.
+@inline(always)
+pub fn ExportKind.to_u8(kind: ExportKind) -> u8 {
+    match kind {
+        .Func => 0x00u8,
+        .Table => 0x01u8,
+        .Memory => 0x02u8,
+        .Global => 0x03u8,
+        .Tag => 0x04u8,
+    }
+}
+
+/// Memory instruction immediate (`align`, optional `memory_index` via bit 6, and `offset`).
+@derive(Copy, Eq, Show)
+pub struct MemArg {
+    /// Static byte offset (`u64` for `memory64`, `<= u32::MAX` for 32-bit memories).
+    pub offset: u64
+    /// Alignment exponent `log2(alignment_bytes)`.
+    pub align: u32
+    /// Target linear memory index (`0` uses compact single-memory encoding; `> 0` sets bit 6).
+    pub memory_index: u32
+}
+
+/// Construct a `MemArg` targeting linear memory `0`.
+@inline(always)
+pub fn MemArg.new(offset: u64, align: u32) -> MemArg {
+    MemArg { offset, align, memory_index: 0u32 }
+}
+
+/// Construct a `MemArg` targeting an explicit linear `memory_index` (multi-memory).
+@inline(always)
+pub fn MemArg.with_memory(offset: u64, align: u32, memory_index: u32) -> MemArg {
+    MemArg { offset, align, memory_index }
+}
+
+/// Encode a `MemArg` into `out` (matching `wasm-encoder` multi-memory flag bit 6).
+@inline(always)
+pub fn MemArg.encode_into(m: MemArg, mut out: std.bytes.Bytes) {
+    if m.memory_index == 0u32 {
+        encode_u32(mut out, m.align)
+        encode_u64(mut out, m.offset)
+    } else {
+        encode_u32(mut out, m.align | 0x40u32)
+        encode_u32(mut out, m.memory_index)
+        encode_u64(mut out, m.offset)
+    }
+}
+
+/// Raw 32-bit IEEE-754 floating-point bit pattern.
+@derive(Copy, Eq, Show)
+pub struct Ieee32 {
+    /// Underlying IEEE-754 binary32 bits.
+    pub bits: u32
+}
+
+/// Construct an `Ieee32` from raw bits.
+@inline(always)
+pub fn Ieee32.from_bits(bits: u32) -> Ieee32 {
+    Ieee32 { bits }
+}
+
+/// Construct an `Ieee32` from an `f32` value.
+@inline(always)
+pub fn Ieee32.from_f32(v: f32) -> Ieee32 {
+    Ieee32 { bits: v.to_bits() }
+}
+
+/// Raw 64-bit IEEE-754 floating-point bit pattern.
+@derive(Copy, Eq, Show)
+pub struct Ieee64 {
+    /// Underlying IEEE-754 binary64 bits.
+    pub bits: u64
+}
+
+/// Construct an `Ieee64` from raw bits.
+@inline(always)
+pub fn Ieee64.from_bits(bits: u64) -> Ieee64 {
+    Ieee64 { bits }
+}
+
+/// Construct an `Ieee64` from an `f64` value.
+@inline(always)
+pub fn Ieee64.from_f64(v: f64) -> Ieee64 {
+    Ieee64 { bits: v.to_bits() }
+}
+
+/// 128-bit SIMD constant value stored as little-endian `(lo, hi)` 64-bit halves.
+@derive(Copy, Eq, Show)
+pub struct V128Value {
+    /// Lower 64 bits (bytes `0..8` in little-endian wire order).
+    pub lo: u64
+    /// Upper 64 bits (bytes `8..16` in little-endian wire order).
+    pub hi: u64
+}
+
+/// Construct a `V128Value` from low and high `u64` words.
+@inline(always)
+pub fn V128Value.from_u64x2(lo: u64, hi: u64) -> V128Value {
+    V128Value { lo, hi }
+}
+
+/// Construct a `V128Value` from four `u32` lanes in little-endian lane order `[l0, l1, l2, l3]`.
+@inline(always)
+pub fn V128Value.from_u32x4(l0: u32, l1: u32, l2: u32, l3: u32) -> V128Value {
+    V128Value {
+        lo: l0.to_u64() | (l1.to_u64() << 32u64),
+        hi: l2.to_u64() | (l3.to_u64() << 32u64),
+    }
+}
+
+/// Construct a `V128Value` from 16 little-endian bytes.
+@inline(always)
+pub fn V128Value.from_bytes(b: [u8; 16]) -> V128Value {
+    V128Value {
+        lo: std.bytes.load_u64_le(b, 0u64),
+        hi: std.bytes.load_u64_le(b, 8u64),
+    }
+}
+
+/// WebAssembly 2.0 constant expression builder (automatically terminated with `0x0B` `end`
+/// on encoding, matching `wasm-encoder::ConstExpr`).
+pub struct ConstExpr {
+    priv buf: std.bytes.Bytes
+}
+
+/// Create an empty `ConstExpr` builder for chaining extended constant instructions.
+pub fn ConstExpr.empty() -> ConstExpr {
+    ConstExpr { buf: std.bytes.Bytes.with_capacity(16u64) }
+}
+
+/// Create a `ConstExpr` from pre-encoded instruction bytes (excluding the trailing `0x0B` `end`).
+pub fn ConstExpr.raw(bytes: [u8]) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `i32.const value`.
+pub fn ConstExpr.i32_const(value: i32) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_byte(0x41u8)
+    encode_i32(mut buf, value)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `i64.const value`.
+pub fn ConstExpr.i64_const(value: i64) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    buf.push_byte(0x42u8)
+    encode_i64(mut buf, value)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `f32.const value`.
+pub fn ConstExpr.f32_const(value: f32) -> ConstExpr {
+    ConstExpr.f32_const_bits(value.to_bits())
+}
+
+/// Create a `ConstExpr` containing `f32.const` with exact IEEE-754 bits.
+pub fn ConstExpr.f32_const_bits(bits: u32) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_byte(0x43u8)
+    encode_f32_bits(mut buf, bits)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `f64.const value`.
+pub fn ConstExpr.f64_const(value: f64) -> ConstExpr {
+    ConstExpr.f64_const_bits(value.to_bits())
+}
+
+/// Create a `ConstExpr` containing `f64.const` with exact IEEE-754 bits.
+pub fn ConstExpr.f64_const_bits(bits: u64) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    buf.push_byte(0x44u8)
+    encode_f64_bits(mut buf, bits)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `v128.const value`.
+pub fn ConstExpr.v128_const(value: V128Value) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_byte(0xFDu8)
+    buf.push_byte(0x0Cu8)
+    encode_v128_u64x2(mut buf, value.lo, value.hi)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `global.get index`.
+pub fn ConstExpr.global_get(index: u32) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_byte(0x23u8)
+    encode_u32(mut buf, index)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `ref.null heap_type`.
+pub fn ConstExpr.ref_null(heap_type: HeapType) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_byte(0xD0u8)
+    heap_type.encode_into(mut buf)
+    ConstExpr { buf }
+}
+
+/// Create a `ConstExpr` containing `ref.func func_index`.
+pub fn ConstExpr.ref_func(func_index: u32) -> ConstExpr {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_byte(0xD2u8)
+    encode_u32(mut buf, func_index)
+    ConstExpr { buf }
+}
+
+/// Clear this `ConstExpr` in place for buffer reuse.
+pub fn ConstExpr.clear(mut ce: ConstExpr) {
+    ce.buf.clear()
+}
+
+/// Append `i32.const value` to this constant expression (extended-const).
+pub fn ConstExpr.push_i32_const(mut ce: ConstExpr, value: i32) {
+    ce.buf.push_byte(0x41u8)
+    encode_i32(mut ce.buf, value)
+}
+
+/// Append `i64.const value` to this constant expression (extended-const).
+pub fn ConstExpr.push_i64_const(mut ce: ConstExpr, value: i64) {
+    ce.buf.push_byte(0x42u8)
+    encode_i64(mut ce.buf, value)
+}
+
+/// Append `f32.const` (raw bits) to this constant expression.
+pub fn ConstExpr.push_f32_const_bits(mut ce: ConstExpr, bits: u32) {
+    ce.buf.push_byte(0x43u8)
+    encode_f32_bits(mut ce.buf, bits)
+}
+
+/// Append `f64.const` (raw bits) to this constant expression.
+pub fn ConstExpr.push_f64_const_bits(mut ce: ConstExpr, bits: u64) {
+    ce.buf.push_byte(0x44u8)
+    encode_f64_bits(mut ce.buf, bits)
+}
+
+/// Append `v128.const` to this constant expression.
+pub fn ConstExpr.push_v128_const(mut ce: ConstExpr, value: V128Value) {
+    ce.buf.push_byte(0xFDu8)
+    ce.buf.push_byte(0x0Cu8)
+    encode_v128_u64x2(mut ce.buf, value.lo, value.hi)
+}
+
+/// Append `global.get index` to this constant expression.
+pub fn ConstExpr.push_global_get(mut ce: ConstExpr, index: u32) {
+    ce.buf.push_byte(0x23u8)
+    encode_u32(mut ce.buf, index)
+}
+
+/// Append `ref.null heap_type` to this constant expression.
+pub fn ConstExpr.push_ref_null(mut ce: ConstExpr, heap_type: HeapType) {
+    ce.buf.push_byte(0xD0u8)
+    heap_type.encode_into(mut ce.buf)
+}
+
+/// Append `ref.func func_index` to this constant expression.
+pub fn ConstExpr.push_ref_func(mut ce: ConstExpr, func_index: u32) {
+    ce.buf.push_byte(0xD2u8)
+    encode_u32(mut ce.buf, func_index)
+}
+
+/// Append `i32.add` (`0x6A`) to this constant expression (extended-const).
+pub fn ConstExpr.push_i32_add(mut ce: ConstExpr) {
+    ce.buf.push_byte(0x6Au8)
+}
+
+/// Append `i32.sub` (`0x6B`) to this constant expression (extended-const).
+pub fn ConstExpr.push_i32_sub(mut ce: ConstExpr) {
+    ce.buf.push_byte(0x6Bu8)
+}
+
+/// Append `i32.mul` (`0x6C`) to this constant expression (extended-const).
+pub fn ConstExpr.push_i32_mul(mut ce: ConstExpr) {
+    ce.buf.push_byte(0x6Cu8)
+}
+
+/// Append `i64.add` (`0x7C`) to this constant expression (extended-const).
+pub fn ConstExpr.push_i64_add(mut ce: ConstExpr) {
+    ce.buf.push_byte(0x7Cu8)
+}
+
+/// Append `i64.sub` (`0x7D`) to this constant expression (extended-const).
+pub fn ConstExpr.push_i64_sub(mut ce: ConstExpr) {
+    ce.buf.push_byte(0x7Du8)
+}
+
+/// Append `i64.mul` (`0x7E`) to this constant expression (extended-const).
+pub fn ConstExpr.push_i64_mul(mut ce: ConstExpr) {
+    ce.buf.push_byte(0x7Eu8)
+}
+
+/// Borrow the un-terminated instruction bytes of this constant expression.
+@inline(always)
+pub fn ConstExpr.raw_bytes(ce: ConstExpr) -> [u8] {
+    ce.buf.view_of()
+}
+
+/// Encode this `ConstExpr` followed by its terminating `0x0B` (`end`) opcode into `out`.
+@inline(always)
+pub fn ConstExpr.encode_into(ce: ConstExpr, mut out: std.bytes.Bytes) {
+    out.push_bytes(ce.buf.view_of())
+    out.push_byte(0x0Bu8)
+}

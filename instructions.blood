@@ -1,0 +1,2176 @@
+/// WebAssembly 2.0 instruction encoding (`Instruction` enum and `Function` builder)
+/// with automatic run-length local compression and zero-overhead `@inline(always)` emitters.
+///
+/// Covers Control, Reference, Parametric, Variable, Table, Memory (incl. multi-memory &
+/// bulk memory `0xFC`), Numeric (all `i32`/`i64`/`f32`/`f64`, sign-extension `0xC0..=0xC4`,
+/// saturating truncations `0xFC 0x00..=0x07`), Exception Handling (`throw`/`throw_ref`),
+/// and SIMD `v128` (`0xFD`).
+namespace wasm_encoder
+
+/// Typed WebAssembly 2.0 instruction enum for `Function.instruction(...)`.
+pub enum Instruction {
+    // Control
+    /// `unreachable` (`0x00`).
+    Unreachable
+    /// `nop` (`0x01`).
+    Nop
+    /// `block bt` (`0x02`).
+    Block(BlockType)
+    /// `loop bt` (`0x03`).
+    Loop(BlockType)
+    /// `if bt` (`0x04`).
+    If(BlockType)
+    /// `else` (`0x05`).
+    Else
+    /// `throw tag` (`0x08`).
+    Throw(u32)
+    /// `throw_ref` (`0x0A`).
+    ThrowRef
+    /// `end` (`0x0B`).
+    End
+    /// `br label` (`0x0C`).
+    Br(u32)
+    /// `br_if label` (`0x0D`).
+    BrIf(u32)
+    /// `br_table targets default` (`0x0E`).
+    BrTable { pub targets: Vec<u32>, pub default_target: u32 }
+    /// `return` (`0x0F`).
+    Return
+    /// `call func_idx` (`0x10`).
+    Call(u32)
+    /// `call_indirect type_index table_index` (`0x11`).
+    CallIndirect { pub type_index: u32, pub table_index: u32 }
+    /// `return_call func_idx` (`0x12`, tail-call).
+    ReturnCall(u32)
+    /// `return_call_indirect type_index table_index` (`0x13`, tail-call).
+    ReturnCallIndirect { pub type_index: u32, pub table_index: u32 }
+
+    // Reference
+    /// `ref.null heap_type` (`0xD0`).
+    RefNull(HeapType)
+    /// `ref.is_null` (`0xD1`).
+    RefIsNull
+    /// `ref.func func_idx` (`0xD2`).
+    RefFunc(u32)
+
+    // Parametric
+    /// `drop` (`0x1A`).
+    Drop
+    /// `select` (`0x1B`).
+    Select
+    /// `select (result t)` (`0x1C 0x01 t`).
+    TypedSelect(ValType)
+    /// `select (result t*)` (`0x1C vec(t)`).
+    TypedSelectMulti(Vec<ValType>)
+
+    // Variable & Table
+    /// `local.get idx` (`0x20`).
+    LocalGet(u32)
+    /// `local.set idx` (`0x21`).
+    LocalSet(u32)
+    /// `local.tee idx` (`0x22`).
+    LocalTee(u32)
+    /// `global.get idx` (`0x23`).
+    GlobalGet(u32)
+    /// `global.set idx` (`0x24`).
+    GlobalSet(u32)
+    /// `table.get table` (`0x25`).
+    TableGet(u32)
+    /// `table.set table` (`0x26`).
+    TableSet(u32)
+    /// `table.init table elem_index` (`0xFC 0x0C elem_index table`).
+    TableInit { pub table: u32, pub elem_index: u32 }
+    /// `elem.drop segment` (`0xFC 0x0D`).
+    ElemDrop(u32)
+    /// `table.copy dst_table src_table` (`0xFC 0x0E`).
+    TableCopy { pub dst_table: u32, pub src_table: u32 }
+    /// `table.grow table` (`0xFC 0x0F`).
+    TableGrow(u32)
+    /// `table.size table` (`0xFC 0x10`).
+    TableSize(u32)
+    /// `table.fill table` (`0xFC 0x11`).
+    TableFill(u32)
+
+    // Memory
+    /// `i32.load` (`0x28`).
+    I32Load(MemArg)
+    /// `i64.load` (`0x29`).
+    I64Load(MemArg)
+    /// `f32.load` (`0x2A`).
+    F32Load(MemArg)
+    /// `f64.load` (`0x2B`).
+    F64Load(MemArg)
+    /// `i32.load8_s` (`0x2C`).
+    I32Load8S(MemArg)
+    /// `i32.load8_u` (`0x2D`).
+    I32Load8U(MemArg)
+    /// `i32.load16_s` (`0x2E`).
+    I32Load16S(MemArg)
+    /// `i32.load16_u` (`0x2F`).
+    I32Load16U(MemArg)
+    /// `i64.load8_s` (`0x30`).
+    I64Load8S(MemArg)
+    /// `i64.load8_u` (`0x31`).
+    I64Load8U(MemArg)
+    /// `i64.load16_s` (`0x32`).
+    I64Load16S(MemArg)
+    /// `i64.load16_u` (`0x33`).
+    I64Load16U(MemArg)
+    /// `i64.load32_s` (`0x34`).
+    I64Load32S(MemArg)
+    /// `i64.load32_u` (`0x35`).
+    I64Load32U(MemArg)
+    /// `i32.store` (`0x36`).
+    I32Store(MemArg)
+    /// `i64.store` (`0x37`).
+    I64Store(MemArg)
+    /// `f32.store` (`0x38`).
+    F32Store(MemArg)
+    /// `f64.store` (`0x39`).
+    F64Store(MemArg)
+    /// `i32.store8` (`0x3A`).
+    I32Store8(MemArg)
+    /// `i32.store16` (`0x3B`).
+    I32Store16(MemArg)
+    /// `i64.store8` (`0x3C`).
+    I64Store8(MemArg)
+    /// `i64.store16` (`0x3D`).
+    I64Store16(MemArg)
+    /// `i64.store32` (`0x3E`).
+    I64Store32(MemArg)
+    /// `memory.size mem` (`0x3F`).
+    MemorySize(u32)
+    /// `memory.grow mem` (`0x40`).
+    MemoryGrow(u32)
+    /// `memory.init mem data_index` (`0xFC 0x08 data_index mem`).
+    MemoryInit { pub mem: u32, pub data_index: u32 }
+    /// `data.drop data_index` (`0xFC 0x09`).
+    DataDrop(u32)
+    /// `memory.copy dst_mem src_mem` (`0xFC 0x0A`).
+    MemoryCopy { pub dst_mem: u32, pub src_mem: u32 }
+    /// `memory.fill mem` (`0xFC 0x0B`).
+    MemoryFill(u32)
+
+    // Numeric Constants
+    /// `i32.const` (`0x41`).
+    I32Const(i32)
+    /// `i64.const` (`0x42`).
+    I64Const(i64)
+    /// `f32.const` (`0x43`).
+    F32Const(Ieee32)
+    /// `f64.const` (`0x44`).
+    F64Const(Ieee64)
+
+    // Numeric Comparisons
+    /// `i32.eqz` (`0x45`).
+    I32Eqz
+    /// `i32.eq` (`0x46`).
+    I32Eq
+    /// `i32.ne` (`0x47`).
+    I32Ne
+    /// `i32.lt_s` (`0x48`).
+    I32LtS
+    /// `i32.lt_u` (`0x49`).
+    I32LtU
+    /// `i32.gt_s` (`0x4A`).
+    I32GtS
+    /// `i32.gt_u` (`0x4B`).
+    I32GtU
+    /// `i32.le_s` (`0x4C`).
+    I32LeS
+    /// `i32.le_u` (`0x4D`).
+    I32LeU
+    /// `i32.ge_s` (`0x4E`).
+    I32GeS
+    /// `i32.ge_u` (`0x4F`).
+    I32GeU
+    /// `i64.eqz` (`0x50`).
+    I64Eqz
+    /// `i64.eq` (`0x51`).
+    I64Eq
+    /// `i64.ne` (`0x52`).
+    I64Ne
+    /// `i64.lt_s` (`0x53`).
+    I64LtS
+    /// `i64.lt_u` (`0x54`).
+    I64LtU
+    /// `i64.gt_s` (`0x55`).
+    I64GtS
+    /// `i64.gt_u` (`0x56`).
+    I64GtU
+    /// `i64.le_s` (`0x57`).
+    I64LeS
+    /// `i64.le_u` (`0x58`).
+    I64LeU
+    /// `i64.ge_s` (`0x59`).
+    I64GeS
+    /// `i64.ge_u` (`0x5A`).
+    I64GeU
+    /// `f32.eq` (`0x5B`).
+    F32Eq
+    /// `f32.ne` (`0x5C`).
+    F32Ne
+    /// `f32.lt` (`0x5D`).
+    F32Lt
+    /// `f32.gt` (`0x5E`).
+    F32Gt
+    /// `f32.le` (`0x5F`).
+    F32Le
+    /// `f32.ge` (`0x60`).
+    F32Ge
+    /// `f64.eq` (`0x61`).
+    F64Eq
+    /// `f64.ne` (`0x62`).
+    F64Ne
+    /// `f64.lt` (`0x63`).
+    F64Lt
+    /// `f64.gt` (`0x64`).
+    F64Gt
+    /// `f64.le` (`0x65`).
+    F64Le
+    /// `f64.ge` (`0x66`).
+    F64Ge
+
+    // Numeric Unary & Binary
+    /// `i32.clz` (`0x67`).
+    I32Clz
+    /// `i32.ctz` (`0x68`).
+    I32Ctz
+    /// `i32.popcnt` (`0x69`).
+    I32Popcnt
+    /// `i32.add` (`0x6A`).
+    I32Add
+    /// `i32.sub` (`0x6B`).
+    I32Sub
+    /// `i32.mul` (`0x6C`).
+    I32Mul
+    /// `i32.div_s` (`0x6D`).
+    I32DivS
+    /// `i32.div_u` (`0x6E`).
+    I32DivU
+    /// `i32.rem_s` (`0x6F`).
+    I32RemS
+    /// `i32.rem_u` (`0x70`).
+    I32RemU
+    /// `i32.and` (`0x71`).
+    I32And
+    /// `i32.or` (`0x72`).
+    I32Or
+    /// `i32.xor` (`0x73`).
+    I32Xor
+    /// `i32.shl` (`0x74`).
+    I32Shl
+    /// `i32.shr_s` (`0x75`).
+    I32ShrS
+    /// `i32.shr_u` (`0x76`).
+    I32ShrU
+    /// `i32.rotl` (`0x77`).
+    I32Rotl
+    /// `i32.rotr` (`0x78`).
+    I32Rotr
+    /// `i64.clz` (`0x79`).
+    I64Clz
+    /// `i64.ctz` (`0x7A`).
+    I64Ctz
+    /// `i64.popcnt` (`0x7B`).
+    I64Popcnt
+    /// `i64.add` (`0x7C`).
+    I64Add
+    /// `i64.sub` (`0x7D`).
+    I64Sub
+    /// `i64.mul` (`0x7E`).
+    I64Mul
+    /// `i64.div_s` (`0x7F`).
+    I64DivS
+    /// `i64.div_u` (`0x80`).
+    I64DivU
+    /// `i64.rem_s` (`0x81`).
+    I64RemS
+    /// `i64.rem_u` (`0x82`).
+    I64RemU
+    /// `i64.and` (`0x83`).
+    I64And
+    /// `i64.or` (`0x84`).
+    I64Or
+    /// `i64.xor` (`0x85`).
+    I64Xor
+    /// `i64.shl` (`0x86`).
+    I64Shl
+    /// `i64.shr_s` (`0x87`).
+    I64ShrS
+    /// `i64.shr_u` (`0x88`).
+    I64ShrU
+    /// `i64.rotl` (`0x89`).
+    I64Rotl
+    /// `i64.rotr` (`0x8A`).
+    I64Rotr
+    /// `f32.abs` (`0x8B`).
+    F32Abs
+    /// `f32.neg` (`0x8C`).
+    F32Neg
+    /// `f32.ceil` (`0x8D`).
+    F32Ceil
+    /// `f32.floor` (`0x8E`).
+    F32Floor
+    /// `f32.trunc` (`0x8F`).
+    F32Trunc
+    /// `f32.nearest` (`0x90`).
+    F32Nearest
+    /// `f32.sqrt` (`0x91`).
+    F32Sqrt
+    /// `f32.add` (`0x92`).
+    F32Add
+    /// `f32.sub` (`0x93`).
+    F32Sub
+    /// `f32.mul` (`0x94`).
+    F32Mul
+    /// `f32.div` (`0x95`).
+    F32Div
+    /// `f32.min` (`0x96`).
+    F32Min
+    /// `f32.max` (`0x97`).
+    F32Max
+    /// `f32.copysign` (`0x98`).
+    F32Copysign
+    /// `f64.abs` (`0x99`).
+    F64Abs
+    /// `f64.neg` (`0x9A`).
+    F64Neg
+    /// `f64.ceil` (`0x9B`).
+    F64Ceil
+    /// `f64.floor` (`0x9C`).
+    F64Floor
+    /// `f64.trunc` (`0x9D`).
+    F64Trunc
+    /// `f64.nearest` (`0x9E`).
+    F64Nearest
+    /// `f64.sqrt` (`0x9F`).
+    F64Sqrt
+    /// `f64.add` (`0xA0`).
+    F64Add
+    /// `f64.sub` (`0xA1`).
+    F64Sub
+    /// `f64.mul` (`0xA2`).
+    F64Mul
+    /// `f64.div` (`0xA3`).
+    F64Div
+    /// `f64.min` (`0xA4`).
+    F64Min
+    /// `f64.max` (`0xA5`).
+    F64Max
+    /// `f64.copysign` (`0xA6`).
+    F64Copysign
+
+    // Conversions & Sign-Extension
+    /// `i32.wrap_i64` (`0xA7`).
+    I32WrapI64
+    /// `i32.trunc_f32_s` (`0xA8`).
+    I32TruncF32S
+    /// `i32.trunc_f32_u` (`0xA9`).
+    I32TruncF32U
+    /// `i32.trunc_f64_s` (`0xAA`).
+    I32TruncF64S
+    /// `i32.trunc_f64_u` (`0xAB`).
+    I32TruncF64U
+    /// `i64.extend_i32_s` (`0xAC`).
+    I64ExtendI32S
+    /// `i64.extend_i32_u` (`0xAD`).
+    I64ExtendI32U
+    /// `i64.trunc_f32_s` (`0xAE`).
+    I64TruncF32S
+    /// `i64.trunc_f32_u` (`0xAF`).
+    I64TruncF32U
+    /// `i64.trunc_f64_s` (`0xB0`).
+    I64TruncF64S
+    /// `i64.trunc_f64_u` (`0xB1`).
+    I64TruncF64U
+    /// `f32.convert_i32_s` (`0xB2`).
+    F32ConvertI32S
+    /// `f32.convert_i32_u` (`0xB3`).
+    F32ConvertI32U
+    /// `f32.convert_i64_s` (`0xB4`).
+    F32ConvertI64S
+    /// `f32.convert_i64_u` (`0xB5`).
+    F32ConvertI64U
+    /// `f32.demote_f64` (`0xB6`).
+    F32DemoteF64
+    /// `f64.convert_i32_s` (`0xB7`).
+    F64ConvertI32S
+    /// `f64.convert_i32_u` (`0xB8`).
+    F64ConvertI32U
+    /// `f64.convert_i64_s` (`0xB9`).
+    F64ConvertI64S
+    /// `f64.convert_i64_u` (`0xBA`).
+    F64ConvertI64U
+    /// `f64.promote_f32` (`0xBB`).
+    F64PromoteF32
+    /// `i32.reinterpret_f32` (`0xBC`).
+    I32ReinterpretF32
+    /// `i64.reinterpret_f64` (`0xBD`).
+    I64ReinterpretF64
+    /// `f32.reinterpret_i32` (`0xBE`).
+    F32ReinterpretI32
+    /// `f64.reinterpret_i64` (`0xBF`).
+    F64ReinterpretI64
+    /// `i32.extend8_s` (`0xC0`).
+    I32Extend8S
+    /// `i32.extend16_s` (`0xC1`).
+    I32Extend16S
+    /// `i64.extend8_s` (`0xC2`).
+    I64Extend8S
+    /// `i64.extend16_s` (`0xC3`).
+    I64Extend16S
+    /// `i64.extend32_s` (`0xC4`).
+    I64Extend32S
+
+    // Saturating Float-to-Int Truncations (`0xFC 0x00..=0x07`)
+    /// `i32.trunc_sat_f32_s` (`0xFC 0x00`).
+    I32TruncSatF32S
+    /// `i32.trunc_sat_f32_u` (`0xFC 0x01`).
+    I32TruncSatF32U
+    /// `i32.trunc_sat_f64_s` (`0xFC 0x02`).
+    I32TruncSatF64S
+    /// `i32.trunc_sat_f64_u` (`0xFC 0x03`).
+    I32TruncSatF64U
+    /// `i64.trunc_sat_f32_s` (`0xFC 0x04`).
+    I64TruncSatF32S
+    /// `i64.trunc_sat_f32_u` (`0xFC 0x05`).
+    I64TruncSatF32U
+    /// `i64.trunc_sat_f64_s` (`0xFC 0x06`).
+    I64TruncSatF64S
+    /// `i64.trunc_sat_f64_u` (`0xFC 0x07`).
+    I64TruncSatF64U
+
+    // SIMD 128-bit (`0xFD`)
+    /// `v128.load` (`0xFD 0x00`).
+    V128Load(MemArg)
+    /// `v128.load8x8_s` (`0xFD 0x01`).
+    V128Load8x8S(MemArg)
+    /// `v128.load8x8_u` (`0xFD 0x02`).
+    V128Load8x8U(MemArg)
+    /// `v128.load16x4_s` (`0xFD 0x03`).
+    V128Load16x4S(MemArg)
+    /// `v128.load16x4_u` (`0xFD 0x04`).
+    V128Load16x4U(MemArg)
+    /// `v128.load32x2_s` (`0xFD 0x05`).
+    V128Load32x2S(MemArg)
+    /// `v128.load32x2_u` (`0xFD 0x06`).
+    V128Load32x2U(MemArg)
+    /// `v128.load8_splat` (`0xFD 0x07`).
+    V128Load8Splat(MemArg)
+    /// `v128.load16_splat` (`0xFD 0x08`).
+    V128Load16Splat(MemArg)
+    /// `v128.load32_splat` (`0xFD 0x09`).
+    V128Load32Splat(MemArg)
+    /// `v128.load64_splat` (`0xFD 0x0A`).
+    V128Load64Splat(MemArg)
+    /// `v128.store` (`0xFD 0x0B`).
+    V128Store(MemArg)
+    /// `v128.const` (`0xFD 0x0C` + 16B LE).
+    V128Const(V128Value)
+    /// `i8x16.shuffle` (`0xFD 0x0D` + 16 lane bytes).
+    I8x16Shuffle([u8; 16])
+    /// `i8x16.swizzle` (`0xFD 0x0E`).
+    I8x16Swizzle
+    /// `i8x16.splat` (`0xFD 0x0F`).
+    I8x16Splat
+    /// `i16x8.splat` (`0xFD 0x10`).
+    I16x8Splat
+    /// `i32x4.splat` (`0xFD 0x11`).
+    I32x4Splat
+    /// `i64x2.splat` (`0xFD 0x12`).
+    I64x2Splat
+    /// `f32x4.splat` (`0xFD 0x13`).
+    F32x4Splat
+    /// `f64x2.splat` (`0xFD 0x14`).
+    F64x2Splat
+    /// `i8x16.extract_lane_s` (`0xFD 0x15`).
+    I8x16ExtractLaneS(u8)
+    /// `i8x16.extract_lane_u` (`0xFD 0x16`).
+    I8x16ExtractLaneU(u8)
+    /// `i8x16.replace_lane` (`0xFD 0x17`).
+    I8x16ReplaceLane(u8)
+    /// `i16x8.extract_lane_s` (`0xFD 0x18`).
+    I16x8ExtractLaneS(u8)
+    /// `i16x8.extract_lane_u` (`0xFD 0x19`).
+    I16x8ExtractLaneU(u8)
+    /// `i16x8.replace_lane` (`0xFD 0x1A`).
+    I16x8ReplaceLane(u8)
+    /// `i32x4.extract_lane` (`0xFD 0x1B`).
+    I32x4ExtractLane(u8)
+    /// `i32x4.replace_lane` (`0xFD 0x1C`).
+    I32x4ReplaceLane(u8)
+    /// `i64x2.extract_lane` (`0xFD 0x1D`).
+    I64x2ExtractLane(u8)
+    /// `i64x2.replace_lane` (`0xFD 0x1E`).
+    I64x2ReplaceLane(u8)
+    /// `f32x4.extract_lane` (`0xFD 0x1F`).
+    F32x4ExtractLane(u8)
+    /// `f32x4.replace_lane` (`0xFD 0x20`).
+    F32x4ReplaceLane(u8)
+    /// `f64x2.extract_lane` (`0xFD 0x21`).
+    F64x2ExtractLane(u8)
+    /// `f64x2.replace_lane` (`0xFD 0x22`).
+    F64x2ReplaceLane(u8)
+    /// `v128.not` (`0xFD 0x4D`).
+    V128Not
+    /// `v128.and` (`0xFD 0x4E`).
+    V128And
+    /// `v128.andnot` (`0xFD 0x4F`).
+    V128AndNot
+    /// `v128.or` (`0xFD 0x50`).
+    V128Or
+    /// `v128.xor` (`0xFD 0x51`).
+    V128Xor
+    /// `v128.bitselect` (`0xFD 0x52`).
+    V128Bitselect
+    /// `v128.any_true` (`0xFD 0x53`).
+    V128AnyTrue
+    /// `v128.load32_zero` (`0xFD 0x5C`).
+    V128Load32Zero(MemArg)
+    /// `v128.load64_zero` (`0xFD 0x5D`).
+    V128Load64Zero(MemArg)
+    /// `i8x16.add` (`0xFD 0x6E`).
+    I8x16Add
+    /// `i8x16.sub` (`0xFD 0x71`).
+    I8x16Sub
+    /// `i16x8.add` (`0xFD 0x8E`).
+    I16x8Add
+    /// `i16x8.sub` (`0xFD 0x91`).
+    I16x8Sub
+    /// `i16x8.mul` (`0xFD 0x95`).
+    I16x8Mul
+    /// `i32x4.abs` (`0xFD 0xA0`).
+    I32x4Abs
+    /// `i32x4.neg` (`0xFD 0xA1`).
+    I32x4Neg
+    /// `i32x4.shl` (`0xFD 0xAB`).
+    I32x4Shl
+    /// `i32x4.shr_s` (`0xFD 0xAC`).
+    I32x4ShrS
+    /// `i32x4.shr_u` (`0xFD 0xAD`).
+    I32x4ShrU
+    /// `i32x4.add` (`0xFD 0xAE`).
+    I32x4Add
+    /// `i32x4.sub` (`0xFD 0xB1`).
+    I32x4Sub
+    /// `i32x4.mul` (`0xFD 0xB5`).
+    I32x4Mul
+    /// `i32x4.min_s` (`0xFD 0xB6`).
+    I32x4MinS
+    /// `i32x4.min_u` (`0xFD 0xB7`).
+    I32x4MinU
+    /// `i32x4.max_s` (`0xFD 0xB8`).
+    I32x4MaxS
+    /// `i32x4.max_u` (`0xFD 0xB9`).
+    I32x4MaxU
+    /// `i64x2.add` (`0xFD 0xCE`).
+    I64x2Add
+    /// `i64x2.sub` (`0xFD 0xD1`).
+    I64x2Sub
+    /// `i64x2.mul` (`0xFD 0xD5`).
+    I64x2Mul
+    /// `f32x4.abs` (`0xFD 0xE0`).
+    F32x4Abs
+    /// `f32x4.neg` (`0xFD 0xE1`).
+    F32x4Neg
+    /// `f32x4.sqrt` (`0xFD 0xE3`).
+    F32x4Sqrt
+    /// `f32x4.add` (`0xFD 0xE4`).
+    F32x4Add
+    /// `f32x4.sub` (`0xFD 0xE5`).
+    F32x4Sub
+    /// `f32x4.mul` (`0xFD 0xE6`).
+    F32x4Mul
+    /// `f32x4.div` (`0xFD 0xE7`).
+    F32x4Div
+    /// `f32x4.min` (`0xFD 0xE8`).
+    F32x4Min
+    /// `f32x4.max` (`0xFD 0xE9`).
+    F32x4Max
+    /// `f64x2.add` (`0xFD 0xF0`).
+    F64x2Add
+    /// `f64x2.sub` (`0xFD 0xF1`).
+    F64x2Sub
+    /// `f64x2.mul` (`0xFD 0xF2`).
+    F64x2Mul
+    /// `f64x2.div` (`0xFD 0xF3`).
+    F64x2Div
+}
+
+/// WebAssembly function body builder (locals declaration + instruction stream).
+///
+/// Reuses a single `std.bytes.Bytes` buffer and supports `.reset_with_locals` /
+/// `.reset_with_locals_types` to encode many functions without repeated heap allocations.
+pub struct Function {
+    priv buf: std.bytes.Bytes
+}
+
+priv fn write_local_groups(mut buf: std.bytes.Bytes, locals: [(u32, ValType)]) {
+    let n: u64 = locals.len()
+    encode_u32(mut buf, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let entry: (u32, ValType) = locals[i]
+        encode_u32(mut buf, entry.0)
+        entry.1.encode_into(mut buf)
+        i += 1u64
+    }
+}
+
+priv fn write_compressed_local_types(mut buf: std.bytes.Bytes, locals: [ValType]) {
+    let n: u64 = locals.len()
+    if n == 0u64 {
+        buf.push_byte(0u8)
+        return
+    }
+    let groups: u32 = 1u32
+    let i: u64 = 1u64
+    while i < n {
+        if locals[i] != locals[i - 1u64] {
+            groups += 1u32
+        }
+        i += 1u64
+    }
+    encode_u32(mut buf, groups)
+    let cur: ValType = locals[0u64]
+    let run: u32 = 1u32
+    let j: u64 = 1u64
+    while j < n {
+        if locals[j] == cur {
+            run += 1u32
+        } else {
+            encode_u32(mut buf, run)
+            cur.encode_into(mut buf)
+            cur = locals[j]
+            run = 1u32
+        }
+        j += 1u64
+    }
+    encode_u32(mut buf, run)
+    cur.encode_into(mut buf)
+}
+
+/// Create a `Function` with no local declarations and default initial capacity (`128` bytes).
+pub fn Function.empty() -> Function {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_byte(0u8)
+    Function { buf }
+}
+
+/// Create a `Function` from explicit `(count, ValType)` local groups (matching `wasm_encoder::Function::new`).
+pub fn Function.new(locals: [(u32, ValType)]) -> Function {
+    Function.with_capacity(locals, 128u64)
+}
+
+/// Create a `Function` from explicit `(count, ValType)` local groups with pre-allocated capacity `cap`.
+pub fn Function.with_capacity(locals: [(u32, ValType)], cap: u64) -> Function {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    write_local_groups(mut buf, locals)
+    Function { buf }
+}
+
+/// Create a `Function` from an uncompressed list of `ValType` locals, automatically
+/// run-length compressing consecutive identical types (e.g. `[I32, I32, I64]` -> `[(2, I32), (1, I64)]`)
+/// with zero temporary allocations.
+pub fn Function.new_with_locals_types(locals: [ValType]) -> Function {
+    Function.new_with_locals_types_with_capacity(locals, 128u64)
+}
+
+/// Create a `Function` from uncompressed `ValType` locals with pre-allocated capacity `cap`.
+pub fn Function.new_with_locals_types_with_capacity(locals: [ValType], cap: u64) -> Function {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    write_compressed_local_types(mut buf, locals)
+    Function { buf }
+}
+
+/// Reset this `Function` in place with explicit `(count, ValType)` local groups (reuses buffer).
+pub fn Function.reset_with_locals(mut f: Function, locals: [(u32, ValType)]) {
+    f.buf.clear()
+    write_local_groups(mut f.buf, locals)
+}
+
+/// Reset this `Function` in place with uncompressed `ValType` locals (auto-compressed, reuses buffer).
+pub fn Function.reset_with_locals_types(mut f: Function, locals: [ValType]) {
+    f.buf.clear()
+    write_compressed_local_types(mut f.buf, locals)
+}
+
+/// Reset this `Function` in place with zero locals (reuses buffer).
+pub fn Function.reset_empty(mut f: Function) {
+    f.buf.clear()
+    f.buf.push_byte(0u8)
+}
+
+/// Reserve at least `additional` extra bytes in this function's buffer.
+@inline(always)
+pub fn Function.reserve(mut f: Function, additional: u64) {
+    f.buf.reserve(additional)
+}
+
+/// Current un-prefixed byte length of the function body (locals + instructions).
+@inline(always)
+pub fn Function.byte_len(f: Function) -> u64 {
+    f.buf.len()
+}
+
+/// Borrow the raw un-prefixed function body bytes (suitable for `CodeSection.raw`).
+@inline(always)
+pub fn Function.as_raw_body(f: Function) -> [u8] {
+    f.buf.view_of()
+}
+
+/// Consume the `Function` and return its raw un-prefixed body `Vec<u8>`.
+pub fn Function.into_raw_body(move f: Function) -> Vec<u8> {
+    match move f {
+        Function { buf } => buf.into_vec(),
+    }
+}
+
+/// Append raw pre-encoded instruction bytes to this function body.
+@inline(always)
+pub fn Function.raw(mut f: Function, bytes: [u8]) {
+    f.buf.push_bytes(bytes)
+}
+
+/// Encode this function body with its LEB128 byte-length prefix into `out`.
+@inline(always)
+pub fn Function.encode_into(f: Function, mut out: std.bytes.Bytes) {
+    let raw: [u8] = f.buf.view_of()
+    encode_u32(mut out, raw.len().to_u32())
+    out.push_bytes(raw)
+}
+
+// ===========================================================================
+// Direct Zero-Overhead Instruction Emitters on `Function`
+// ===========================================================================
+
+// --- Control ---
+
+/// Emit `unreachable` (`0x00`).
+@inline(always)
+pub fn Function.unreachable(mut f: Function) { f.buf.push_byte(0x00u8) }
+
+/// Emit `nop` (`0x01`).
+@inline(always)
+pub fn Function.nop(mut f: Function) { f.buf.push_byte(0x01u8) }
+
+/// Emit `block bt` (`0x02`).
+@inline(always)
+pub fn Function.block(mut f: Function, bt: BlockType) {
+    f.buf.push_byte(0x02u8)
+    bt.encode_into(mut f.buf)
+}
+
+/// Emit `loop bt` (`0x03`).
+@inline(always)
+pub fn Function.loop_(mut f: Function, bt: BlockType) {
+    f.buf.push_byte(0x03u8)
+    bt.encode_into(mut f.buf)
+}
+
+/// Emit `if bt` (`0x04`).
+@inline(always)
+pub fn Function.if_(mut f: Function, bt: BlockType) {
+    f.buf.push_byte(0x04u8)
+    bt.encode_into(mut f.buf)
+}
+
+/// Emit `else` (`0x05`).
+@inline(always)
+pub fn Function.else_(mut f: Function) { f.buf.push_byte(0x05u8) }
+
+/// Emit `throw tag` (`0x08`).
+@inline(always)
+pub fn Function.throw(mut f: Function, tag: u32) {
+    f.buf.push_byte(0x08u8)
+    encode_u32(mut f.buf, tag)
+}
+
+/// Emit `throw_ref` (`0x0A`).
+@inline(always)
+pub fn Function.throw_ref(mut f: Function) { f.buf.push_byte(0x0Au8) }
+
+/// Emit `end` (`0x0B`).
+@inline(always)
+pub fn Function.end(mut f: Function) { f.buf.push_byte(0x0Bu8) }
+
+/// Emit `br label` (`0x0C`).
+@inline(always)
+pub fn Function.br(mut f: Function, label: u32) {
+    f.buf.push_byte(0x0Cu8)
+    encode_u32(mut f.buf, label)
+}
+
+/// Emit `br_if label` (`0x0D`).
+@inline(always)
+pub fn Function.br_if(mut f: Function, label: u32) {
+    f.buf.push_byte(0x0Du8)
+    encode_u32(mut f.buf, label)
+}
+
+/// Emit `br_table targets default_target` (`0x0E`).
+pub fn Function.br_table(mut f: Function, targets: [u32], default_target: u32) {
+    f.buf.push_byte(0x0Eu8)
+    encode_u32_vec(mut f.buf, targets)
+    encode_u32(mut f.buf, default_target)
+}
+
+/// Emit `return` (`0x0F`).
+@inline(always)
+pub fn Function.return_(mut f: Function) { f.buf.push_byte(0x0Fu8) }
+
+/// Emit `call func_idx` (`0x10`).
+@inline(always)
+pub fn Function.call(mut f: Function, func_idx: u32) {
+    f.buf.push_byte(0x10u8)
+    encode_u32(mut f.buf, func_idx)
+}
+
+/// Emit `call_indirect` (`0x11`, wire order: `type_index`, then `table_index`).
+@inline(always)
+pub fn Function.call_indirect(mut f: Function, type_index: u32, table_index: u32) {
+    f.buf.push_byte(0x11u8)
+    encode_u32(mut f.buf, type_index)
+    encode_u32(mut f.buf, table_index)
+}
+
+/// Emit `return_call func_idx` (`0x12`, tail-call).
+@inline(always)
+pub fn Function.return_call(mut f: Function, func_idx: u32) {
+    f.buf.push_byte(0x12u8)
+    encode_u32(mut f.buf, func_idx)
+}
+
+/// Emit `return_call_indirect` (`0x13`, wire order: `type_index`, then `table_index`).
+@inline(always)
+pub fn Function.return_call_indirect(mut f: Function, type_index: u32, table_index: u32) {
+    f.buf.push_byte(0x13u8)
+    encode_u32(mut f.buf, type_index)
+    encode_u32(mut f.buf, table_index)
+}
+
+// --- Reference ---
+
+/// Emit `ref.null heap_type` (`0xD0`).
+@inline(always)
+pub fn Function.ref_null(mut f: Function, ht: HeapType) {
+    f.buf.push_byte(0xD0u8)
+    ht.encode_into(mut f.buf)
+}
+
+/// Emit `ref.is_null` (`0xD1`).
+@inline(always)
+pub fn Function.ref_is_null(mut f: Function) { f.buf.push_byte(0xD1u8) }
+
+/// Emit `ref.func func_idx` (`0xD2`).
+@inline(always)
+pub fn Function.ref_func(mut f: Function, func_idx: u32) {
+    f.buf.push_byte(0xD2u8)
+    encode_u32(mut f.buf, func_idx)
+}
+
+// --- Parametric ---
+
+/// Emit `drop` (`0x1A`).
+@inline(always)
+pub fn Function.drop(mut f: Function) { f.buf.push_byte(0x1Au8) }
+
+/// Emit `select` (`0x1B`).
+@inline(always)
+pub fn Function.select(mut f: Function) { f.buf.push_byte(0x1Bu8) }
+
+/// Emit `select (result ty)` (`0x1C 0x01 ty`).
+@inline(always)
+pub fn Function.typed_select(mut f: Function, ty: ValType) {
+    f.buf.push_byte(0x1Cu8)
+    f.buf.push_byte(0x01u8)
+    ty.encode_into(mut f.buf)
+}
+
+/// Emit `select (result tys*)` (`0x1C vec(tys)`).
+pub fn Function.typed_select_multi(mut f: Function, tys: [ValType]) {
+    f.buf.push_byte(0x1Cu8)
+    let n: u64 = tys.len()
+    encode_u32(mut f.buf, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        tys[i].encode_into(mut f.buf)
+        i += 1u64
+    }
+}
+
+// --- Variable & Table ---
+
+/// Emit `local.get idx` (`0x20`).
+@inline(always)
+pub fn Function.local_get(mut f: Function, idx: u32) {
+    f.buf.push_byte(0x20u8)
+    encode_u32(mut f.buf, idx)
+}
+
+/// Emit `local.set idx` (`0x21`).
+@inline(always)
+pub fn Function.local_set(mut f: Function, idx: u32) {
+    f.buf.push_byte(0x21u8)
+    encode_u32(mut f.buf, idx)
+}
+
+/// Emit `local.tee idx` (`0x22`).
+@inline(always)
+pub fn Function.local_tee(mut f: Function, idx: u32) {
+    f.buf.push_byte(0x22u8)
+    encode_u32(mut f.buf, idx)
+}
+
+/// Emit `global.get idx` (`0x23`).
+@inline(always)
+pub fn Function.global_get(mut f: Function, idx: u32) {
+    f.buf.push_byte(0x23u8)
+    encode_u32(mut f.buf, idx)
+}
+
+/// Emit `global.set idx` (`0x24`).
+@inline(always)
+pub fn Function.global_set(mut f: Function, idx: u32) {
+    f.buf.push_byte(0x24u8)
+    encode_u32(mut f.buf, idx)
+}
+
+/// Emit `table.get table` (`0x25`).
+@inline(always)
+pub fn Function.table_get(mut f: Function, table: u32) {
+    f.buf.push_byte(0x25u8)
+    encode_u32(mut f.buf, table)
+}
+
+/// Emit `table.set table` (`0x26`).
+@inline(always)
+pub fn Function.table_set(mut f: Function, table: u32) {
+    f.buf.push_byte(0x26u8)
+    encode_u32(mut f.buf, table)
+}
+
+/// Emit `table.init` (`0xFC 0x0C`, wire order: `elem_index`, then `table`).
+@inline(always)
+pub fn Function.table_init(mut f: Function, table: u32, elem_index: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x0Cu8)
+    encode_u32(mut f.buf, elem_index)
+    encode_u32(mut f.buf, table)
+}
+
+/// Emit `elem.drop segment` (`0xFC 0x0D`).
+@inline(always)
+pub fn Function.elem_drop(mut f: Function, segment: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x0Du8)
+    encode_u32(mut f.buf, segment)
+}
+
+/// Emit `table.copy` (`0xFC 0x0E`, wire order: `dst_table`, then `src_table`).
+@inline(always)
+pub fn Function.table_copy(mut f: Function, dst_table: u32, src_table: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x0Eu8)
+    encode_u32(mut f.buf, dst_table)
+    encode_u32(mut f.buf, src_table)
+}
+
+/// Emit `table.grow table` (`0xFC 0x0F`).
+@inline(always)
+pub fn Function.table_grow(mut f: Function, table: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x0Fu8)
+    encode_u32(mut f.buf, table)
+}
+
+/// Emit `table.size table` (`0xFC 0x10`).
+@inline(always)
+pub fn Function.table_size(mut f: Function, table: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x10u8)
+    encode_u32(mut f.buf, table)
+}
+
+/// Emit `table.fill table` (`0xFC 0x11`).
+@inline(always)
+pub fn Function.table_fill(mut f: Function, table: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x11u8)
+    encode_u32(mut f.buf, table)
+}
+
+// --- Memory ---
+
+/// Emit `i32.load` (`0x28`).
+@inline(always)
+pub fn Function.i32_load(mut f: Function, m: MemArg) { f.buf.push_byte(0x28u8); m.encode_into(mut f.buf) }
+/// Emit `i64.load` (`0x29`).
+@inline(always)
+pub fn Function.i64_load(mut f: Function, m: MemArg) { f.buf.push_byte(0x29u8); m.encode_into(mut f.buf) }
+/// Emit `f32.load` (`0x2A`).
+@inline(always)
+pub fn Function.f32_load(mut f: Function, m: MemArg) { f.buf.push_byte(0x2Au8); m.encode_into(mut f.buf) }
+/// Emit `f64.load` (`0x2B`).
+@inline(always)
+pub fn Function.f64_load(mut f: Function, m: MemArg) { f.buf.push_byte(0x2Bu8); m.encode_into(mut f.buf) }
+/// Emit `i32.load8_s` (`0x2C`).
+@inline(always)
+pub fn Function.i32_load8_s(mut f: Function, m: MemArg) { f.buf.push_byte(0x2Cu8); m.encode_into(mut f.buf) }
+/// Emit `i32.load8_u` (`0x2D`).
+@inline(always)
+pub fn Function.i32_load8_u(mut f: Function, m: MemArg) { f.buf.push_byte(0x2Du8); m.encode_into(mut f.buf) }
+/// Emit `i32.load16_s` (`0x2E`).
+@inline(always)
+pub fn Function.i32_load16_s(mut f: Function, m: MemArg) { f.buf.push_byte(0x2Eu8); m.encode_into(mut f.buf) }
+/// Emit `i32.load16_u` (`0x2F`).
+@inline(always)
+pub fn Function.i32_load16_u(mut f: Function, m: MemArg) { f.buf.push_byte(0x2Fu8); m.encode_into(mut f.buf) }
+/// Emit `i64.load8_s` (`0x30`).
+@inline(always)
+pub fn Function.i64_load8_s(mut f: Function, m: MemArg) { f.buf.push_byte(0x30u8); m.encode_into(mut f.buf) }
+/// Emit `i64.load8_u` (`0x31`).
+@inline(always)
+pub fn Function.i64_load8_u(mut f: Function, m: MemArg) { f.buf.push_byte(0x31u8); m.encode_into(mut f.buf) }
+/// Emit `i64.load16_s` (`0x32`).
+@inline(always)
+pub fn Function.i64_load16_s(mut f: Function, m: MemArg) { f.buf.push_byte(0x32u8); m.encode_into(mut f.buf) }
+/// Emit `i64.load16_u` (`0x33`).
+@inline(always)
+pub fn Function.i64_load16_u(mut f: Function, m: MemArg) { f.buf.push_byte(0x33u8); m.encode_into(mut f.buf) }
+/// Emit `i64.load32_s` (`0x34`).
+@inline(always)
+pub fn Function.i64_load32_s(mut f: Function, m: MemArg) { f.buf.push_byte(0x34u8); m.encode_into(mut f.buf) }
+/// Emit `i64.load32_u` (`0x35`).
+@inline(always)
+pub fn Function.i64_load32_u(mut f: Function, m: MemArg) { f.buf.push_byte(0x35u8); m.encode_into(mut f.buf) }
+/// Emit `i32.store` (`0x36`).
+@inline(always)
+pub fn Function.i32_store(mut f: Function, m: MemArg) { f.buf.push_byte(0x36u8); m.encode_into(mut f.buf) }
+/// Emit `i64.store` (`0x37`).
+@inline(always)
+pub fn Function.i64_store(mut f: Function, m: MemArg) { f.buf.push_byte(0x37u8); m.encode_into(mut f.buf) }
+/// Emit `f32.store` (`0x38`).
+@inline(always)
+pub fn Function.f32_store(mut f: Function, m: MemArg) { f.buf.push_byte(0x38u8); m.encode_into(mut f.buf) }
+/// Emit `f64.store` (`0x39`).
+@inline(always)
+pub fn Function.f64_store(mut f: Function, m: MemArg) { f.buf.push_byte(0x39u8); m.encode_into(mut f.buf) }
+/// Emit `i32.store8` (`0x3A`).
+@inline(always)
+pub fn Function.i32_store8(mut f: Function, m: MemArg) { f.buf.push_byte(0x3Au8); m.encode_into(mut f.buf) }
+/// Emit `i32.store16` (`0x3B`).
+@inline(always)
+pub fn Function.i32_store16(mut f: Function, m: MemArg) { f.buf.push_byte(0x3Bu8); m.encode_into(mut f.buf) }
+/// Emit `i64.store8` (`0x3C`).
+@inline(always)
+pub fn Function.i64_store8(mut f: Function, m: MemArg) { f.buf.push_byte(0x3Cu8); m.encode_into(mut f.buf) }
+/// Emit `i64.store16` (`0x3D`).
+@inline(always)
+pub fn Function.i64_store16(mut f: Function, m: MemArg) { f.buf.push_byte(0x3Du8); m.encode_into(mut f.buf) }
+/// Emit `i64.store32` (`0x3E`).
+@inline(always)
+pub fn Function.i64_store32(mut f: Function, m: MemArg) { f.buf.push_byte(0x3Eu8); m.encode_into(mut f.buf) }
+
+/// Emit `memory.size mem` (`0x3F`).
+@inline(always)
+pub fn Function.memory_size(mut f: Function, mem: u32) {
+    f.buf.push_byte(0x3Fu8)
+    encode_u32(mut f.buf, mem)
+}
+
+/// Emit `memory.grow mem` (`0x40`).
+@inline(always)
+pub fn Function.memory_grow(mut f: Function, mem: u32) {
+    f.buf.push_byte(0x40u8)
+    encode_u32(mut f.buf, mem)
+}
+
+/// Emit `memory.init` (`0xFC 0x08`, wire order: `data_index`, then `mem`).
+@inline(always)
+pub fn Function.memory_init(mut f: Function, mem: u32, data_index: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x08u8)
+    encode_u32(mut f.buf, data_index)
+    encode_u32(mut f.buf, mem)
+}
+
+/// Emit `data.drop data_index` (`0xFC 0x09`).
+@inline(always)
+pub fn Function.data_drop(mut f: Function, data_index: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x09u8)
+    encode_u32(mut f.buf, data_index)
+}
+
+/// Emit `memory.copy` (`0xFC 0x0A`, wire order: `dst_mem`, then `src_mem`).
+@inline(always)
+pub fn Function.memory_copy(mut f: Function, dst_mem: u32, src_mem: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x0Au8)
+    encode_u32(mut f.buf, dst_mem)
+    encode_u32(mut f.buf, src_mem)
+}
+
+/// Emit `memory.fill mem` (`0xFC 0x0B`).
+@inline(always)
+pub fn Function.memory_fill(mut f: Function, mem: u32) {
+    f.buf.push_byte(0xFCu8)
+    f.buf.push_byte(0x0Bu8)
+    encode_u32(mut f.buf, mem)
+}
+
+// --- Numeric Constants ---
+
+/// Emit `i32.const v` (`0x41`).
+@inline(always)
+pub fn Function.i32_const(mut f: Function, v: i32) {
+    f.buf.push_byte(0x41u8)
+    encode_i32(mut f.buf, v)
+}
+
+/// Emit `i64.const v` (`0x42`).
+@inline(always)
+pub fn Function.i64_const(mut f: Function, v: i64) {
+    f.buf.push_byte(0x42u8)
+    encode_i64(mut f.buf, v)
+}
+
+/// Emit `f32.const v` (`0x43`).
+@inline(always)
+pub fn Function.f32_const(mut f: Function, v: f32) {
+    f.buf.push_byte(0x43u8)
+    encode_f32(mut f.buf, v)
+}
+
+/// Emit `f32.const` from exact IEEE-754 `u32` bits (`0x43`).
+@inline(always)
+pub fn Function.f32_const_bits(mut f: Function, bits: u32) {
+    f.buf.push_byte(0x43u8)
+    encode_f32_bits(mut f.buf, bits)
+}
+
+/// Emit `f64.const v` (`0x44`).
+@inline(always)
+pub fn Function.f64_const(mut f: Function, v: f64) {
+    f.buf.push_byte(0x44u8)
+    encode_f64(mut f.buf, v)
+}
+
+/// Emit `f64.const` from exact IEEE-754 `u64` bits (`0x44`).
+@inline(always)
+pub fn Function.f64_const_bits(mut f: Function, bits: u64) {
+    f.buf.push_byte(0x44u8)
+    encode_f64_bits(mut f.buf, bits)
+}
+
+// --- Numeric Comparisons (`0x45..=0x66`) ---
+
+/// Emit `i32.eqz` (`0x45`).
+@inline(always)
+pub fn Function.i32_eqz(mut f: Function) { f.buf.push_byte(0x45u8) }
+/// Emit `i32.eq` (`0x46`).
+@inline(always)
+pub fn Function.i32_eq(mut f: Function) { f.buf.push_byte(0x46u8) }
+/// Emit `i32.ne` (`0x47`).
+@inline(always)
+pub fn Function.i32_ne(mut f: Function) { f.buf.push_byte(0x47u8) }
+/// Emit `i32.lt_s` (`0x48`).
+@inline(always)
+pub fn Function.i32_lt_s(mut f: Function) { f.buf.push_byte(0x48u8) }
+/// Emit `i32.lt_u` (`0x49`).
+@inline(always)
+pub fn Function.i32_lt_u(mut f: Function) { f.buf.push_byte(0x49u8) }
+/// Emit `i32.gt_s` (`0x4A`).
+@inline(always)
+pub fn Function.i32_gt_s(mut f: Function) { f.buf.push_byte(0x4Au8) }
+/// Emit `i32.gt_u` (`0x4B`).
+@inline(always)
+pub fn Function.i32_gt_u(mut f: Function) { f.buf.push_byte(0x4Bu8) }
+/// Emit `i32.le_s` (`0x4C`).
+@inline(always)
+pub fn Function.i32_le_s(mut f: Function) { f.buf.push_byte(0x4Cu8) }
+/// Emit `i32.le_u` (`0x4D`).
+@inline(always)
+pub fn Function.i32_le_u(mut f: Function) { f.buf.push_byte(0x4Du8) }
+/// Emit `i32.ge_s` (`0x4E`).
+@inline(always)
+pub fn Function.i32_ge_s(mut f: Function) { f.buf.push_byte(0x4Eu8) }
+/// Emit `i32.ge_u` (`0x4F`).
+@inline(always)
+pub fn Function.i32_ge_u(mut f: Function) { f.buf.push_byte(0x4Fu8) }
+/// Emit `i64.eqz` (`0x50`).
+@inline(always)
+pub fn Function.i64_eqz(mut f: Function) { f.buf.push_byte(0x50u8) }
+/// Emit `i64.eq` (`0x51`).
+@inline(always)
+pub fn Function.i64_eq(mut f: Function) { f.buf.push_byte(0x51u8) }
+/// Emit `i64.ne` (`0x52`).
+@inline(always)
+pub fn Function.i64_ne(mut f: Function) { f.buf.push_byte(0x52u8) }
+/// Emit `i64.lt_s` (`0x53`).
+@inline(always)
+pub fn Function.i64_lt_s(mut f: Function) { f.buf.push_byte(0x53u8) }
+/// Emit `i64.lt_u` (`0x54`).
+@inline(always)
+pub fn Function.i64_lt_u(mut f: Function) { f.buf.push_byte(0x54u8) }
+/// Emit `i64.gt_s` (`0x55`).
+@inline(always)
+pub fn Function.i64_gt_s(mut f: Function) { f.buf.push_byte(0x55u8) }
+/// Emit `i64.gt_u` (`0x56`).
+@inline(always)
+pub fn Function.i64_gt_u(mut f: Function) { f.buf.push_byte(0x56u8) }
+/// Emit `i64.le_s` (`0x57`).
+@inline(always)
+pub fn Function.i64_le_s(mut f: Function) { f.buf.push_byte(0x57u8) }
+/// Emit `i64.le_u` (`0x58`).
+@inline(always)
+pub fn Function.i64_le_u(mut f: Function) { f.buf.push_byte(0x58u8) }
+/// Emit `i64.ge_s` (`0x59`).
+@inline(always)
+pub fn Function.i64_ge_s(mut f: Function) { f.buf.push_byte(0x59u8) }
+/// Emit `i64.ge_u` (`0x5A`).
+@inline(always)
+pub fn Function.i64_ge_u(mut f: Function) { f.buf.push_byte(0x5Au8) }
+/// Emit `f32.eq` (`0x5B`).
+@inline(always)
+pub fn Function.f32_eq(mut f: Function) { f.buf.push_byte(0x5Bu8) }
+/// Emit `f32.ne` (`0x5C`).
+@inline(always)
+pub fn Function.f32_ne(mut f: Function) { f.buf.push_byte(0x5Cu8) }
+/// Emit `f32.lt` (`0x5D`).
+@inline(always)
+pub fn Function.f32_lt(mut f: Function) { f.buf.push_byte(0x5Du8) }
+/// Emit `f32.gt` (`0x5E`).
+@inline(always)
+pub fn Function.f32_gt(mut f: Function) { f.buf.push_byte(0x5Eu8) }
+/// Emit `f32.le` (`0x5F`).
+@inline(always)
+pub fn Function.f32_le(mut f: Function) { f.buf.push_byte(0x5Fu8) }
+/// Emit `f32.ge` (`0x60`).
+@inline(always)
+pub fn Function.f32_ge(mut f: Function) { f.buf.push_byte(0x60u8) }
+/// Emit `f64.eq` (`0x61`).
+@inline(always)
+pub fn Function.f64_eq(mut f: Function) { f.buf.push_byte(0x61u8) }
+/// Emit `f64.ne` (`0x62`).
+@inline(always)
+pub fn Function.f64_ne(mut f: Function) { f.buf.push_byte(0x62u8) }
+/// Emit `f64.lt` (`0x63`).
+@inline(always)
+pub fn Function.f64_lt(mut f: Function) { f.buf.push_byte(0x63u8) }
+/// Emit `f64.gt` (`0x64`).
+@inline(always)
+pub fn Function.f64_gt(mut f: Function) { f.buf.push_byte(0x64u8) }
+/// Emit `f64.le` (`0x65`).
+@inline(always)
+pub fn Function.f64_le(mut f: Function) { f.buf.push_byte(0x65u8) }
+/// Emit `f64.ge` (`0x66`).
+@inline(always)
+pub fn Function.f64_ge(mut f: Function) { f.buf.push_byte(0x66u8) }
+
+// --- Numeric Unary & Binary (`0x67..=0xA6`) ---
+
+/// Emit `i32.clz` (`0x67`).
+@inline(always)
+pub fn Function.i32_clz(mut f: Function) { f.buf.push_byte(0x67u8) }
+/// Emit `i32.ctz` (`0x68`).
+@inline(always)
+pub fn Function.i32_ctz(mut f: Function) { f.buf.push_byte(0x68u8) }
+/// Emit `i32.popcnt` (`0x69`).
+@inline(always)
+pub fn Function.i32_popcnt(mut f: Function) { f.buf.push_byte(0x69u8) }
+/// Emit `i32.add` (`0x6A`).
+@inline(always)
+pub fn Function.i32_add(mut f: Function) { f.buf.push_byte(0x6Au8) }
+/// Emit `i32.sub` (`0x6B`).
+@inline(always)
+pub fn Function.i32_sub(mut f: Function) { f.buf.push_byte(0x6Bu8) }
+/// Emit `i32.mul` (`0x6C`).
+@inline(always)
+pub fn Function.i32_mul(mut f: Function) { f.buf.push_byte(0x6Cu8) }
+/// Emit `i32.div_s` (`0x6D`).
+@inline(always)
+pub fn Function.i32_div_s(mut f: Function) { f.buf.push_byte(0x6Du8) }
+/// Emit `i32.div_u` (`0x6E`).
+@inline(always)
+pub fn Function.i32_div_u(mut f: Function) { f.buf.push_byte(0x6Eu8) }
+/// Emit `i32.rem_s` (`0x6F`).
+@inline(always)
+pub fn Function.i32_rem_s(mut f: Function) { f.buf.push_byte(0x6Fu8) }
+/// Emit `i32.rem_u` (`0x70`).
+@inline(always)
+pub fn Function.i32_rem_u(mut f: Function) { f.buf.push_byte(0x70u8) }
+/// Emit `i32.and` (`0x71`).
+@inline(always)
+pub fn Function.i32_and(mut f: Function) { f.buf.push_byte(0x71u8) }
+/// Emit `i32.or` (`0x72`).
+@inline(always)
+pub fn Function.i32_or(mut f: Function) { f.buf.push_byte(0x72u8) }
+/// Emit `i32.xor` (`0x73`).
+@inline(always)
+pub fn Function.i32_xor(mut f: Function) { f.buf.push_byte(0x73u8) }
+/// Emit `i32.shl` (`0x74`).
+@inline(always)
+pub fn Function.i32_shl(mut f: Function) { f.buf.push_byte(0x74u8) }
+/// Emit `i32.shr_s` (`0x75`).
+@inline(always)
+pub fn Function.i32_shr_s(mut f: Function) { f.buf.push_byte(0x75u8) }
+/// Emit `i32.shr_u` (`0x76`).
+@inline(always)
+pub fn Function.i32_shr_u(mut f: Function) { f.buf.push_byte(0x76u8) }
+/// Emit `i32.rotl` (`0x77`).
+@inline(always)
+pub fn Function.i32_rotl(mut f: Function) { f.buf.push_byte(0x77u8) }
+/// Emit `i32.rotr` (`0x78`).
+@inline(always)
+pub fn Function.i32_rotr(mut f: Function) { f.buf.push_byte(0x78u8) }
+/// Emit `i64.clz` (`0x79`).
+@inline(always)
+pub fn Function.i64_clz(mut f: Function) { f.buf.push_byte(0x79u8) }
+/// Emit `i64.ctz` (`0x7A`).
+@inline(always)
+pub fn Function.i64_ctz(mut f: Function) { f.buf.push_byte(0x7Au8) }
+/// Emit `i64.popcnt` (`0x7B`).
+@inline(always)
+pub fn Function.i64_popcnt(mut f: Function) { f.buf.push_byte(0x7Bu8) }
+/// Emit `i64.add` (`0x7C`).
+@inline(always)
+pub fn Function.i64_add(mut f: Function) { f.buf.push_byte(0x7Cu8) }
+/// Emit `i64.sub` (`0x7D`).
+@inline(always)
+pub fn Function.i64_sub(mut f: Function) { f.buf.push_byte(0x7Du8) }
+/// Emit `i64.mul` (`0x7E`).
+@inline(always)
+pub fn Function.i64_mul(mut f: Function) { f.buf.push_byte(0x7Eu8) }
+/// Emit `i64.div_s` (`0x7F`).
+@inline(always)
+pub fn Function.i64_div_s(mut f: Function) { f.buf.push_byte(0x7Fu8) }
+/// Emit `i64.div_u` (`0x80`).
+@inline(always)
+pub fn Function.i64_div_u(mut f: Function) { f.buf.push_byte(0x80u8) }
+/// Emit `i64.rem_s` (`0x81`).
+@inline(always)
+pub fn Function.i64_rem_s(mut f: Function) { f.buf.push_byte(0x81u8) }
+/// Emit `i64.rem_u` (`0x82`).
+@inline(always)
+pub fn Function.i64_rem_u(mut f: Function) { f.buf.push_byte(0x82u8) }
+/// Emit `i64.and` (`0x83`).
+@inline(always)
+pub fn Function.i64_and(mut f: Function) { f.buf.push_byte(0x83u8) }
+/// Emit `i64.or` (`0x84`).
+@inline(always)
+pub fn Function.i64_or(mut f: Function) { f.buf.push_byte(0x84u8) }
+/// Emit `i64.xor` (`0x85`).
+@inline(always)
+pub fn Function.i64_xor(mut f: Function) { f.buf.push_byte(0x85u8) }
+/// Emit `i64.shl` (`0x86`).
+@inline(always)
+pub fn Function.i64_shl(mut f: Function) { f.buf.push_byte(0x86u8) }
+/// Emit `i64.shr_s` (`0x87`).
+@inline(always)
+pub fn Function.i64_shr_s(mut f: Function) { f.buf.push_byte(0x87u8) }
+/// Emit `i64.shr_u` (`0x88`).
+@inline(always)
+pub fn Function.i64_shr_u(mut f: Function) { f.buf.push_byte(0x88u8) }
+/// Emit `i64.rotl` (`0x89`).
+@inline(always)
+pub fn Function.i64_rotl(mut f: Function) { f.buf.push_byte(0x89u8) }
+/// Emit `i64.rotr` (`0x8A`).
+@inline(always)
+pub fn Function.i64_rotr(mut f: Function) { f.buf.push_byte(0x8Au8) }
+/// Emit `f32.abs` (`0x8B`).
+@inline(always)
+pub fn Function.f32_abs(mut f: Function) { f.buf.push_byte(0x8Bu8) }
+/// Emit `f32.neg` (`0x8C`).
+@inline(always)
+pub fn Function.f32_neg(mut f: Function) { f.buf.push_byte(0x8Cu8) }
+/// Emit `f32.ceil` (`0x8D`).
+@inline(always)
+pub fn Function.f32_ceil(mut f: Function) { f.buf.push_byte(0x8Du8) }
+/// Emit `f32.floor` (`0x8E`).
+@inline(always)
+pub fn Function.f32_floor(mut f: Function) { f.buf.push_byte(0x8Eu8) }
+/// Emit `f32.trunc` (`0x8F`).
+@inline(always)
+pub fn Function.f32_trunc(mut f: Function) { f.buf.push_byte(0x8Fu8) }
+/// Emit `f32.nearest` (`0x90`).
+@inline(always)
+pub fn Function.f32_nearest(mut f: Function) { f.buf.push_byte(0x90u8) }
+/// Emit `f32.sqrt` (`0x91`).
+@inline(always)
+pub fn Function.f32_sqrt(mut f: Function) { f.buf.push_byte(0x91u8) }
+/// Emit `f32.add` (`0x92`).
+@inline(always)
+pub fn Function.f32_add(mut f: Function) { f.buf.push_byte(0x92u8) }
+/// Emit `f32.sub` (`0x93`).
+@inline(always)
+pub fn Function.f32_sub(mut f: Function) { f.buf.push_byte(0x93u8) }
+/// Emit `f32.mul` (`0x94`).
+@inline(always)
+pub fn Function.f32_mul(mut f: Function) { f.buf.push_byte(0x94u8) }
+/// Emit `f32.div` (`0x95`).
+@inline(always)
+pub fn Function.f32_div(mut f: Function) { f.buf.push_byte(0x95u8) }
+/// Emit `f32.min` (`0x96`).
+@inline(always)
+pub fn Function.f32_min(mut f: Function) { f.buf.push_byte(0x96u8) }
+/// Emit `f32.max` (`0x97`).
+@inline(always)
+pub fn Function.f32_max(mut f: Function) { f.buf.push_byte(0x97u8) }
+/// Emit `f32.copysign` (`0x98`).
+@inline(always)
+pub fn Function.f32_copysign(mut f: Function) { f.buf.push_byte(0x98u8) }
+/// Emit `f64.abs` (`0x99`).
+@inline(always)
+pub fn Function.f64_abs(mut f: Function) { f.buf.push_byte(0x99u8) }
+/// Emit `f64.neg` (`0x9A`).
+@inline(always)
+pub fn Function.f64_neg(mut f: Function) { f.buf.push_byte(0x9Au8) }
+/// Emit `f64.ceil` (`0x9B`).
+@inline(always)
+pub fn Function.f64_ceil(mut f: Function) { f.buf.push_byte(0x9Bu8) }
+/// Emit `f64.floor` (`0x9C`).
+@inline(always)
+pub fn Function.f64_floor(mut f: Function) { f.buf.push_byte(0x9Cu8) }
+/// Emit `f64.trunc` (`0x9D`).
+@inline(always)
+pub fn Function.f64_trunc(mut f: Function) { f.buf.push_byte(0x9Du8) }
+/// Emit `f64.nearest` (`0x9E`).
+@inline(always)
+pub fn Function.f64_nearest(mut f: Function) { f.buf.push_byte(0x9Eu8) }
+/// Emit `f64.sqrt` (`0x9F`).
+@inline(always)
+pub fn Function.f64_sqrt(mut f: Function) { f.buf.push_byte(0x9Fu8) }
+/// Emit `f64.add` (`0xA0`).
+@inline(always)
+pub fn Function.f64_add(mut f: Function) { f.buf.push_byte(0xA0u8) }
+/// Emit `f64.sub` (`0xA1`).
+@inline(always)
+pub fn Function.f64_sub(mut f: Function) { f.buf.push_byte(0xA1u8) }
+/// Emit `f64.mul` (`0xA2`).
+@inline(always)
+pub fn Function.f64_mul(mut f: Function) { f.buf.push_byte(0xA2u8) }
+/// Emit `f64.div` (`0xA3`).
+@inline(always)
+pub fn Function.f64_div(mut f: Function) { f.buf.push_byte(0xA3u8) }
+/// Emit `f64.min` (`0xA4`).
+@inline(always)
+pub fn Function.f64_min(mut f: Function) { f.buf.push_byte(0xA4u8) }
+/// Emit `f64.max` (`0xA5`).
+@inline(always)
+pub fn Function.f64_max(mut f: Function) { f.buf.push_byte(0xA5u8) }
+/// Emit `f64.copysign` (`0xA6`).
+@inline(always)
+pub fn Function.f64_copysign(mut f: Function) { f.buf.push_byte(0xA6u8) }
+
+// --- Conversions & Sign-Extension (`0xA7..=0xC4`) ---
+
+/// Emit `i32.wrap_i64` (`0xA7`).
+@inline(always)
+pub fn Function.i32_wrap_i64(mut f: Function) { f.buf.push_byte(0xA7u8) }
+/// Emit `i32.trunc_f32_s` (`0xA8`).
+@inline(always)
+pub fn Function.i32_trunc_f32_s(mut f: Function) { f.buf.push_byte(0xA8u8) }
+/// Emit `i32.trunc_f32_u` (`0xA9`).
+@inline(always)
+pub fn Function.i32_trunc_f32_u(mut f: Function) { f.buf.push_byte(0xA9u8) }
+/// Emit `i32.trunc_f64_s` (`0xAA`).
+@inline(always)
+pub fn Function.i32_trunc_f64_s(mut f: Function) { f.buf.push_byte(0xAAu8) }
+/// Emit `i32.trunc_f64_u` (`0xAB`).
+@inline(always)
+pub fn Function.i32_trunc_f64_u(mut f: Function) { f.buf.push_byte(0xABu8) }
+/// Emit `i64.extend_i32_s` (`0xAC`).
+@inline(always)
+pub fn Function.i64_extend_i32_s(mut f: Function) { f.buf.push_byte(0xACu8) }
+/// Emit `i64.extend_i32_u` (`0xAD`).
+@inline(always)
+pub fn Function.i64_extend_i32_u(mut f: Function) { f.buf.push_byte(0xADu8) }
+/// Emit `i64.trunc_f32_s` (`0xAE`).
+@inline(always)
+pub fn Function.i64_trunc_f32_s(mut f: Function) { f.buf.push_byte(0xAEu8) }
+/// Emit `i64.trunc_f32_u` (`0xAF`).
+@inline(always)
+pub fn Function.i64_trunc_f32_u(mut f: Function) { f.buf.push_byte(0xAFu8) }
+/// Emit `i64.trunc_f64_s` (`0xB0`).
+@inline(always)
+pub fn Function.i64_trunc_f64_s(mut f: Function) { f.buf.push_byte(0xB0u8) }
+/// Emit `i64.trunc_f64_u` (`0xB1`).
+@inline(always)
+pub fn Function.i64_trunc_f64_u(mut f: Function) { f.buf.push_byte(0xB1u8) }
+/// Emit `f32.convert_i32_s` (`0xB2`).
+@inline(always)
+pub fn Function.f32_convert_i32_s(mut f: Function) { f.buf.push_byte(0xB2u8) }
+/// Emit `f32.convert_i32_u` (`0xB3`).
+@inline(always)
+pub fn Function.f32_convert_i32_u(mut f: Function) { f.buf.push_byte(0xB3u8) }
+/// Emit `f32.convert_i64_s` (`0xB4`).
+@inline(always)
+pub fn Function.f32_convert_i64_s(mut f: Function) { f.buf.push_byte(0xB4u8) }
+/// Emit `f32.convert_i64_u` (`0xB5`).
+@inline(always)
+pub fn Function.f32_convert_i64_u(mut f: Function) { f.buf.push_byte(0xB5u8) }
+/// Emit `f32.demote_f64` (`0xB6`).
+@inline(always)
+pub fn Function.f32_demote_f64(mut f: Function) { f.buf.push_byte(0xB6u8) }
+/// Emit `f64.convert_i32_s` (`0xB7`).
+@inline(always)
+pub fn Function.f64_convert_i32_s(mut f: Function) { f.buf.push_byte(0xB7u8) }
+/// Emit `f64.convert_i32_u` (`0xB8`).
+@inline(always)
+pub fn Function.f64_convert_i32_u(mut f: Function) { f.buf.push_byte(0xB8u8) }
+/// Emit `f64.convert_i64_s` (`0xB9`).
+@inline(always)
+pub fn Function.f64_convert_i64_s(mut f: Function) { f.buf.push_byte(0xB9u8) }
+/// Emit `f64.convert_i64_u` (`0xBA`).
+@inline(always)
+pub fn Function.f64_convert_i64_u(mut f: Function) { f.buf.push_byte(0xBAu8) }
+/// Emit `f64.promote_f32` (`0xBB`).
+@inline(always)
+pub fn Function.f64_promote_f32(mut f: Function) { f.buf.push_byte(0xBBu8) }
+/// Emit `i32.reinterpret_f32` (`0xBC`).
+@inline(always)
+pub fn Function.i32_reinterpret_f32(mut f: Function) { f.buf.push_byte(0xBCu8) }
+/// Emit `i64.reinterpret_f64` (`0xBD`).
+@inline(always)
+pub fn Function.i64_reinterpret_f64(mut f: Function) { f.buf.push_byte(0xBDu8) }
+/// Emit `f32.reinterpret_i32` (`0xBE`).
+@inline(always)
+pub fn Function.f32_reinterpret_i32(mut f: Function) { f.buf.push_byte(0xBEu8) }
+/// Emit `f64.reinterpret_i64` (`0xBF`).
+@inline(always)
+pub fn Function.f64_reinterpret_i64(mut f: Function) { f.buf.push_byte(0xBFu8) }
+/// Emit `i32.extend8_s` (`0xC0`).
+@inline(always)
+pub fn Function.i32_extend8_s(mut f: Function) { f.buf.push_byte(0xC0u8) }
+/// Emit `i32.extend16_s` (`0xC1`).
+@inline(always)
+pub fn Function.i32_extend16_s(mut f: Function) { f.buf.push_byte(0xC1u8) }
+/// Emit `i64.extend8_s` (`0xC2`).
+@inline(always)
+pub fn Function.i64_extend8_s(mut f: Function) { f.buf.push_byte(0xC2u8) }
+/// Emit `i64.extend16_s` (`0xC3`).
+@inline(always)
+pub fn Function.i64_extend16_s(mut f: Function) { f.buf.push_byte(0xC3u8) }
+/// Emit `i64.extend32_s` (`0xC4`).
+@inline(always)
+pub fn Function.i64_extend32_s(mut f: Function) { f.buf.push_byte(0xC4u8) }
+
+// --- Saturating Truncations (`0xFC 0x00..=0x07`) ---
+
+/// Emit `i32.trunc_sat_f32_s` (`0xFC 0x00`).
+@inline(always)
+pub fn Function.i32_trunc_sat_f32_s(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x00u8) }
+/// Emit `i32.trunc_sat_f32_u` (`0xFC 0x01`).
+@inline(always)
+pub fn Function.i32_trunc_sat_f32_u(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x01u8) }
+/// Emit `i32.trunc_sat_f64_s` (`0xFC 0x02`).
+@inline(always)
+pub fn Function.i32_trunc_sat_f64_s(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x02u8) }
+/// Emit `i32.trunc_sat_f64_u` (`0xFC 0x03`).
+@inline(always)
+pub fn Function.i32_trunc_sat_f64_u(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x03u8) }
+/// Emit `i64.trunc_sat_f32_s` (`0xFC 0x04`).
+@inline(always)
+pub fn Function.i64_trunc_sat_f32_s(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x04u8) }
+/// Emit `i64.trunc_sat_f32_u` (`0xFC 0x05`).
+@inline(always)
+pub fn Function.i64_trunc_sat_f32_u(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x05u8) }
+/// Emit `i64.trunc_sat_f64_s` (`0xFC 0x06`).
+@inline(always)
+pub fn Function.i64_trunc_sat_f64_s(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x06u8) }
+/// Emit `i64.trunc_sat_f64_u` (`0xFC 0x07`).
+@inline(always)
+pub fn Function.i64_trunc_sat_f64_u(mut f: Function) { f.buf.push_byte(0xFCu8); f.buf.push_byte(0x07u8) }
+
+// --- SIMD 128-bit (`0xFD`) ---
+
+/// Emit an arbitrary `0xFD` SIMD opcode with no additional immediates.
+@inline(always)
+pub fn Function.simd_op(mut f: Function, op: u32) {
+    f.buf.push_byte(0xFDu8)
+    encode_u32(mut f.buf, op)
+}
+
+/// Emit `v128.load` (`0xFD 0x00`).
+@inline(always)
+pub fn Function.v128_load(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8)
+    f.buf.push_byte(0x00u8)
+    m.encode_into(mut f.buf)
+}
+
+/// Emit `v128.load8x8_s` (`0xFD 0x01`).
+@inline(always)
+pub fn Function.v128_load8x8_s(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x01u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load8x8_u` (`0xFD 0x02`).
+@inline(always)
+pub fn Function.v128_load8x8_u(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x02u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load16x4_s` (`0xFD 0x03`).
+@inline(always)
+pub fn Function.v128_load16x4_s(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x03u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load16x4_u` (`0xFD 0x04`).
+@inline(always)
+pub fn Function.v128_load16x4_u(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x04u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load32x2_s` (`0xFD 0x05`).
+@inline(always)
+pub fn Function.v128_load32x2_s(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x05u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load32x2_u` (`0xFD 0x06`).
+@inline(always)
+pub fn Function.v128_load32x2_u(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x06u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load8_splat` (`0xFD 0x07`).
+@inline(always)
+pub fn Function.v128_load8_splat(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x07u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load16_splat` (`0xFD 0x08`).
+@inline(always)
+pub fn Function.v128_load16_splat(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x08u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load32_splat` (`0xFD 0x09`).
+@inline(always)
+pub fn Function.v128_load32_splat(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x09u8); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load64_splat` (`0xFD 0x0A`).
+@inline(always)
+pub fn Function.v128_load64_splat(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8); f.buf.push_byte(0x0Au8); m.encode_into(mut f.buf)
+}
+
+/// Emit `v128.store` (`0xFD 0x0B`).
+@inline(always)
+pub fn Function.v128_store(mut f: Function, m: MemArg) {
+    f.buf.push_byte(0xFDu8)
+    f.buf.push_byte(0x0Bu8)
+    m.encode_into(mut f.buf)
+}
+
+/// Emit `v128.const` (`0xFD 0x0C` + 16B LE).
+@inline(always)
+pub fn Function.v128_const(mut f: Function, value: V128Value) {
+    f.buf.push_byte(0xFDu8)
+    f.buf.push_byte(0x0Cu8)
+    encode_v128_u64x2(mut f.buf, value.lo, value.hi)
+}
+
+/// Emit `i8x16.shuffle` (`0xFD 0x0D` + 16 lane bytes).
+@inline(always)
+pub fn Function.i8x16_shuffle(mut f: Function, lanes: [u8; 16]) {
+    f.buf.push_byte(0xFDu8)
+    f.buf.push_byte(0x0Du8)
+    f.buf.push_bytes(lanes)
+}
+
+/// Emit `i8x16.swizzle` (`0xFD 0x0E`).
+@inline(always)
+pub fn Function.i8x16_swizzle(mut f: Function) { f.simd_op(0x0Eu32) }
+/// Emit `i8x16.splat` (`0xFD 0x0F`).
+@inline(always)
+pub fn Function.i8x16_splat(mut f: Function) { f.simd_op(0x0Fu32) }
+/// Emit `i16x8.splat` (`0xFD 0x10`).
+@inline(always)
+pub fn Function.i16x8_splat(mut f: Function) { f.simd_op(0x10u32) }
+/// Emit `i32x4.splat` (`0xFD 0x11`).
+@inline(always)
+pub fn Function.i32x4_splat(mut f: Function) { f.simd_op(0x11u32) }
+/// Emit `i64x2.splat` (`0xFD 0x12`).
+@inline(always)
+pub fn Function.i64x2_splat(mut f: Function) { f.simd_op(0x12u32) }
+/// Emit `f32x4.splat` (`0xFD 0x13`).
+@inline(always)
+pub fn Function.f32x4_splat(mut f: Function) { f.simd_op(0x13u32) }
+/// Emit `f64x2.splat` (`0xFD 0x14`).
+@inline(always)
+pub fn Function.f64x2_splat(mut f: Function) { f.simd_op(0x14u32) }
+
+/// Emit `i8x16.extract_lane_s` (`0xFD 0x15` + lane).
+@inline(always)
+pub fn Function.i8x16_extract_lane_s(mut f: Function, lane: u8) { f.simd_op(0x15u32); f.buf.push_byte(lane) }
+/// Emit `i8x16.extract_lane_u` (`0xFD 0x16` + lane).
+@inline(always)
+pub fn Function.i8x16_extract_lane_u(mut f: Function, lane: u8) { f.simd_op(0x16u32); f.buf.push_byte(lane) }
+/// Emit `i8x16.replace_lane` (`0xFD 0x17` + lane).
+@inline(always)
+pub fn Function.i8x16_replace_lane(mut f: Function, lane: u8) { f.simd_op(0x17u32); f.buf.push_byte(lane) }
+/// Emit `i16x8.extract_lane_s` (`0xFD 0x18` + lane).
+@inline(always)
+pub fn Function.i16x8_extract_lane_s(mut f: Function, lane: u8) { f.simd_op(0x18u32); f.buf.push_byte(lane) }
+/// Emit `i16x8.extract_lane_u` (`0xFD 0x19` + lane).
+@inline(always)
+pub fn Function.i16x8_extract_lane_u(mut f: Function, lane: u8) { f.simd_op(0x19u32); f.buf.push_byte(lane) }
+/// Emit `i16x8.replace_lane` (`0xFD 0x1A` + lane).
+@inline(always)
+pub fn Function.i16x8_replace_lane(mut f: Function, lane: u8) { f.simd_op(0x1Au32); f.buf.push_byte(lane) }
+/// Emit `i32x4.extract_lane` (`0xFD 0x1B` + lane).
+@inline(always)
+pub fn Function.i32x4_extract_lane(mut f: Function, lane: u8) { f.simd_op(0x1Bu32); f.buf.push_byte(lane) }
+/// Emit `i32x4.replace_lane` (`0xFD 0x1C` + lane).
+@inline(always)
+pub fn Function.i32x4_replace_lane(mut f: Function, lane: u8) { f.simd_op(0x1Cu32); f.buf.push_byte(lane) }
+/// Emit `i64x2.extract_lane` (`0xFD 0x1D` + lane).
+@inline(always)
+pub fn Function.i64x2_extract_lane(mut f: Function, lane: u8) { f.simd_op(0x1Du32); f.buf.push_byte(lane) }
+/// Emit `i64x2.replace_lane` (`0xFD 0x1E` + lane).
+@inline(always)
+pub fn Function.i64x2_replace_lane(mut f: Function, lane: u8) { f.simd_op(0x1Eu32); f.buf.push_byte(lane) }
+/// Emit `f32x4.extract_lane` (`0xFD 0x1F` + lane).
+@inline(always)
+pub fn Function.f32x4_extract_lane(mut f: Function, lane: u8) { f.simd_op(0x1Fu32); f.buf.push_byte(lane) }
+/// Emit `f32x4.replace_lane` (`0xFD 0x20` + lane).
+@inline(always)
+pub fn Function.f32x4_replace_lane(mut f: Function, lane: u8) { f.simd_op(0x20u32); f.buf.push_byte(lane) }
+/// Emit `f64x2.extract_lane` (`0xFD 0x21` + lane).
+@inline(always)
+pub fn Function.f64x2_extract_lane(mut f: Function, lane: u8) { f.simd_op(0x21u32); f.buf.push_byte(lane) }
+/// Emit `f64x2.replace_lane` (`0xFD 0x22` + lane).
+@inline(always)
+pub fn Function.f64x2_replace_lane(mut f: Function, lane: u8) { f.simd_op(0x22u32); f.buf.push_byte(lane) }
+
+/// Emit `v128.not` (`0xFD 0x4D`).
+@inline(always)
+pub fn Function.v128_not(mut f: Function) { f.simd_op(0x4Du32) }
+/// Emit `v128.and` (`0xFD 0x4E`).
+@inline(always)
+pub fn Function.v128_and(mut f: Function) { f.simd_op(0x4Eu32) }
+/// Emit `v128.andnot` (`0xFD 0x4F`).
+@inline(always)
+pub fn Function.v128_andnot(mut f: Function) { f.simd_op(0x4Fu32) }
+/// Emit `v128.or` (`0xFD 0x50`).
+@inline(always)
+pub fn Function.v128_or(mut f: Function) { f.simd_op(0x50u32) }
+/// Emit `v128.xor` (`0xFD 0x51`).
+@inline(always)
+pub fn Function.v128_xor(mut f: Function) { f.simd_op(0x51u32) }
+/// Emit `v128.bitselect` (`0xFD 0x52`).
+@inline(always)
+pub fn Function.v128_bitselect(mut f: Function) { f.simd_op(0x52u32) }
+/// Emit `v128.any_true` (`0xFD 0x53`).
+@inline(always)
+pub fn Function.v128_any_true(mut f: Function) { f.simd_op(0x53u32) }
+/// Emit `v128.load32_zero` (`0xFD 0x5C`).
+@inline(always)
+pub fn Function.v128_load32_zero(mut f: Function, m: MemArg) {
+    f.simd_op(0x5Cu32); m.encode_into(mut f.buf)
+}
+/// Emit `v128.load64_zero` (`0xFD 0x5D`).
+@inline(always)
+pub fn Function.v128_load64_zero(mut f: Function, m: MemArg) {
+    f.simd_op(0x5Du32); m.encode_into(mut f.buf)
+}
+
+/// Emit `i8x16.add` (`0xFD 0x6E`).
+@inline(always)
+pub fn Function.i8x16_add(mut f: Function) { f.simd_op(0x6Eu32) }
+/// Emit `i8x16.sub` (`0xFD 0x71`).
+@inline(always)
+pub fn Function.i8x16_sub(mut f: Function) { f.simd_op(0x71u32) }
+/// Emit `i16x8.add` (`0xFD 0x8E`).
+@inline(always)
+pub fn Function.i16x8_add(mut f: Function) { f.simd_op(0x8Eu32) }
+/// Emit `i16x8.sub` (`0xFD 0x91`).
+@inline(always)
+pub fn Function.i16x8_sub(mut f: Function) { f.simd_op(0x91u32) }
+/// Emit `i16x8.mul` (`0xFD 0x95`).
+@inline(always)
+pub fn Function.i16x8_mul(mut f: Function) { f.simd_op(0x95u32) }
+/// Emit `i32x4.abs` (`0xFD 0xA0`).
+@inline(always)
+pub fn Function.i32x4_abs(mut f: Function) { f.simd_op(0xA0u32) }
+/// Emit `i32x4.neg` (`0xFD 0xA1`).
+@inline(always)
+pub fn Function.i32x4_neg(mut f: Function) { f.simd_op(0xA1u32) }
+/// Emit `i32x4.shl` (`0xFD 0xAB`).
+@inline(always)
+pub fn Function.i32x4_shl(mut f: Function) { f.simd_op(0xABu32) }
+/// Emit `i32x4.shr_s` (`0xFD 0xAC`).
+@inline(always)
+pub fn Function.i32x4_shr_s(mut f: Function) { f.simd_op(0xACu32) }
+/// Emit `i32x4.shr_u` (`0xFD 0xAD`).
+@inline(always)
+pub fn Function.i32x4_shr_u(mut f: Function) { f.simd_op(0xADu32) }
+/// Emit `i32x4.add` (`0xFD 0xAE`).
+@inline(always)
+pub fn Function.i32x4_add(mut f: Function) { f.simd_op(0xAEu32) }
+/// Emit `i32x4.sub` (`0xFD 0xB1`).
+@inline(always)
+pub fn Function.i32x4_sub(mut f: Function) { f.simd_op(0xB1u32) }
+/// Emit `i32x4.mul` (`0xFD 0xB5`).
+@inline(always)
+pub fn Function.i32x4_mul(mut f: Function) { f.simd_op(0xB5u32) }
+/// Emit `i32x4.min_s` (`0xFD 0xB6`).
+@inline(always)
+pub fn Function.i32x4_min_s(mut f: Function) { f.simd_op(0xB6u32) }
+/// Emit `i32x4.min_u` (`0xFD 0xB7`).
+@inline(always)
+pub fn Function.i32x4_min_u(mut f: Function) { f.simd_op(0xB7u32) }
+/// Emit `i32x4.max_s` (`0xFD 0xB8`).
+@inline(always)
+pub fn Function.i32x4_max_s(mut f: Function) { f.simd_op(0xB8u32) }
+/// Emit `i32x4.max_u` (`0xFD 0xB9`).
+@inline(always)
+pub fn Function.i32x4_max_u(mut f: Function) { f.simd_op(0xB9u32) }
+/// Emit `i64x2.add` (`0xFD 0xCE`).
+@inline(always)
+pub fn Function.i64x2_add(mut f: Function) { f.simd_op(0xCEu32) }
+/// Emit `i64x2.sub` (`0xFD 0xD1`).
+@inline(always)
+pub fn Function.i64x2_sub(mut f: Function) { f.simd_op(0xD1u32) }
+/// Emit `i64x2.mul` (`0xFD 0xD5`).
+@inline(always)
+pub fn Function.i64x2_mul(mut f: Function) { f.simd_op(0xD5u32) }
+/// Emit `f32x4.abs` (`0xFD 0xE0`).
+@inline(always)
+pub fn Function.f32x4_abs(mut f: Function) { f.simd_op(0xE0u32) }
+/// Emit `f32x4.neg` (`0xFD 0xE1`).
+@inline(always)
+pub fn Function.f32x4_neg(mut f: Function) { f.simd_op(0xE1u32) }
+/// Emit `f32x4.sqrt` (`0xFD 0xE3`).
+@inline(always)
+pub fn Function.f32x4_sqrt(mut f: Function) { f.simd_op(0xE3u32) }
+/// Emit `f32x4.add` (`0xFD 0xE4`).
+@inline(always)
+pub fn Function.f32x4_add(mut f: Function) { f.simd_op(0xE4u32) }
+/// Emit `f32x4.sub` (`0xFD 0xE5`).
+@inline(always)
+pub fn Function.f32x4_sub(mut f: Function) { f.simd_op(0xE5u32) }
+/// Emit `f32x4.mul` (`0xFD 0xE6`).
+@inline(always)
+pub fn Function.f32x4_mul(mut f: Function) { f.simd_op(0xE6u32) }
+/// Emit `f32x4.div` (`0xFD 0xE7`).
+@inline(always)
+pub fn Function.f32x4_div(mut f: Function) { f.buf.push_byte(0xFDu8); encode_u32(mut f.buf, 0xE7u32) }
+/// Emit `f32x4.min` (`0xFD 0xE8`).
+@inline(always)
+pub fn Function.f32x4_min(mut f: Function) { f.simd_op(0xE8u32) }
+/// Emit `f32x4.max` (`0xFD 0xE9`).
+@inline(always)
+pub fn Function.f32x4_max(mut f: Function) { f.simd_op(0xE9u32) }
+/// Emit `f64x2.add` (`0xFD 0xF0`).
+@inline(always)
+pub fn Function.f64x2_add(mut f: Function) { f.simd_op(0xF0u32) }
+/// Emit `f64x2.sub` (`0xFD 0xF1`).
+@inline(always)
+pub fn Function.f64x2_sub(mut f: Function) { f.simd_op(0xF1u32) }
+/// Emit `f64x2.mul` (`0xFD 0xF2`).
+@inline(always)
+pub fn Function.f64x2_mul(mut f: Function) { f.simd_op(0xF2u32) }
+/// Emit `f64x2.div` (`0xFD 0xF3`).
+@inline(always)
+pub fn Function.f64x2_div(mut f: Function) { f.simd_op(0xF3u32) }
+
+/// Encode a typed `Instruction` enum variant into this `Function`.
+pub fn Function.instruction(mut f: Function, insn: Instruction) {
+    match insn {
+        .Unreachable => f.unreachable(),
+        .Nop => f.nop(),
+        .Block(bt) => f.block(bt),
+        .Loop(bt) => f.loop_(bt),
+        .If(bt) => f.if_(bt),
+        .Else => f.else_(),
+        .Throw(tag) => f.throw(tag),
+        .ThrowRef => f.throw_ref(),
+        .End => f.end(),
+        .Br(l) => f.br(l),
+        .BrIf(l) => f.br_if(l),
+        .BrTable { targets, default_target } => f.br_table(targets.view_of(), default_target),
+        .Return => f.return_(),
+        .Call(idx) => f.call(idx),
+        .CallIndirect { type_index, table_index } => f.call_indirect(type_index, table_index),
+        .ReturnCall(idx) => f.return_call(idx),
+        .ReturnCallIndirect { type_index, table_index } => {
+            f.return_call_indirect(type_index, table_index)
+        },
+
+        .RefNull(ht) => f.ref_null(ht),
+        .RefIsNull => f.ref_is_null(),
+        .RefFunc(idx) => f.ref_func(idx),
+
+        .Drop => f.drop(),
+        .Select => f.select(),
+        .TypedSelect(ty) => f.typed_select(ty),
+        .TypedSelectMulti(tys) => f.typed_select_multi(tys.view_of()),
+
+        .LocalGet(idx) => f.local_get(idx),
+        .LocalSet(idx) => f.local_set(idx),
+        .LocalTee(idx) => f.local_tee(idx),
+        .GlobalGet(idx) => f.global_get(idx),
+        .GlobalSet(idx) => f.global_set(idx),
+        .TableGet(t) => f.table_get(t),
+        .TableSet(t) => f.table_set(t),
+        .TableInit { table, elem_index } => f.table_init(table, elem_index),
+        .ElemDrop(seg) => f.elem_drop(seg),
+        .TableCopy { dst_table, src_table } => f.table_copy(dst_table, src_table),
+        .TableGrow(t) => f.table_grow(t),
+        .TableSize(t) => f.table_size(t),
+        .TableFill(t) => f.table_fill(t),
+
+        .I32Load(m) => f.i32_load(m),
+        .I64Load(m) => f.i64_load(m),
+        .F32Load(m) => f.f32_load(m),
+        .F64Load(m) => f.f64_load(m),
+        .I32Load8S(m) => f.i32_load8_s(m),
+        .I32Load8U(m) => f.i32_load8_u(m),
+        .I32Load16S(m) => f.i32_load16_s(m),
+        .I32Load16U(m) => f.i32_load16_u(m),
+        .I64Load8S(m) => f.i64_load8_s(m),
+        .I64Load8U(m) => f.i64_load8_u(m),
+        .I64Load16S(m) => f.i64_load16_s(m),
+        .I64Load16U(m) => f.i64_load16_u(m),
+        .I64Load32S(m) => f.i64_load32_s(m),
+        .I64Load32U(m) => f.i64_load32_u(m),
+        .I32Store(m) => f.i32_store(m),
+        .I64Store(m) => f.i64_store(m),
+        .F32Store(m) => f.f32_store(m),
+        .F64Store(m) => f.f64_store(m),
+        .I32Store8(m) => f.i32_store8(m),
+        .I32Store16(m) => f.i32_store16(m),
+        .I64Store8(m) => f.i64_store8(m),
+        .I64Store16(m) => f.i64_store16(m),
+        .I64Store32(m) => f.i64_store32(m),
+        .MemorySize(mem) => f.memory_size(mem),
+        .MemoryGrow(mem) => f.memory_grow(mem),
+        .MemoryInit { mem, data_index } => f.memory_init(mem, data_index),
+        .DataDrop(seg) => f.data_drop(seg),
+        .MemoryCopy { dst_mem, src_mem } => f.memory_copy(dst_mem, src_mem),
+        .MemoryFill(mem) => f.memory_fill(mem),
+
+        .I32Const(v) => f.i32_const(v),
+        .I64Const(v) => f.i64_const(v),
+        .F32Const(v) => f.f32_const_bits(v.bits),
+        .F64Const(v) => f.f64_const_bits(v.bits),
+
+        .I32Eqz => f.i32_eqz(),
+        .I32Eq => f.i32_eq(),
+        .I32Ne => f.i32_ne(),
+        .I32LtS => f.i32_lt_s(),
+        .I32LtU => f.i32_lt_u(),
+        .I32GtS => f.i32_gt_s(),
+        .I32GtU => f.i32_gt_u(),
+        .I32LeS => f.i32_le_s(),
+        .I32LeU => f.i32_le_u(),
+        .I32GeS => f.i32_ge_s(),
+        .I32GeU => f.i32_ge_u(),
+        .I64Eqz => f.i64_eqz(),
+        .I64Eq => f.i64_eq(),
+        .I64Ne => f.i64_ne(),
+        .I64LtS => f.i64_lt_s(),
+        .I64LtU => f.i64_lt_u(),
+        .I64GtS => f.i64_gt_s(),
+        .I64GtU => f.i64_gt_u(),
+        .I64LeS => f.i64_le_s(),
+        .I64LeU => f.i64_le_u(),
+        .I64GeS => f.i64_ge_s(),
+        .I64GeU => f.i64_ge_u(),
+        .F32Eq => f.f32_eq(),
+        .F32Ne => f.f32_ne(),
+        .F32Lt => f.f32_lt(),
+        .F32Gt => f.f32_gt(),
+        .F32Le => f.f32_le(),
+        .F32Ge => f.f32_ge(),
+        .F64Eq => f.f64_eq(),
+        .F64Ne => f.f64_ne(),
+        .F64Lt => f.f64_lt(),
+        .F64Gt => f.f64_gt(),
+        .F64Le => f.f64_le(),
+        .F64Ge => f.f64_ge(),
+
+        .I32Clz => f.i32_clz(),
+        .I32Ctz => f.i32_ctz(),
+        .I32Popcnt => f.i32_popcnt(),
+        .I32Add => f.i32_add(),
+        .I32Sub => f.i32_sub(),
+        .I32Mul => f.i32_mul(),
+        .I32DivS => f.i32_div_s(),
+        .I32DivU => f.i32_div_u(),
+        .I32RemS => f.i32_rem_s(),
+        .I32RemU => f.i32_rem_u(),
+        .I32And => f.i32_and(),
+        .I32Or => f.i32_or(),
+        .I32Xor => f.i32_xor(),
+        .I32Shl => f.i32_shl(),
+        .I32ShrS => f.i32_shr_s(),
+        .I32ShrU => f.i32_shr_u(),
+        .I32Rotl => f.i32_rotl(),
+        .I32Rotr => f.i32_rotr(),
+        .I64Clz => f.i64_clz(),
+        .I64Ctz => f.i64_ctz(),
+        .I64Popcnt => f.i64_popcnt(),
+        .I64Add => f.i64_add(),
+        .I64Sub => f.i64_sub(),
+        .I64Mul => f.i64_mul(),
+        .I64DivS => f.i64_div_s(),
+        .I64DivU => f.i64_div_u(),
+        .I64RemS => f.i64_rem_s(),
+        .I64RemU => f.i64_rem_u(),
+        .I64And => f.i64_and(),
+        .I64Or => f.i64_or(),
+        .I64Xor => f.i64_xor(),
+        .I64Shl => f.i64_shl(),
+        .I64ShrS => f.i64_shr_s(),
+        .I64ShrU => f.i64_shr_u(),
+        .I64Rotl => f.i64_rotl(),
+        .I64Rotr => f.i64_rotr(),
+        .F32Abs => f.f32_abs(),
+        .F32Neg => f.f32_neg(),
+        .F32Ceil => f.f32_ceil(),
+        .F32Floor => f.f32_floor(),
+        .F32Trunc => f.f32_trunc(),
+        .F32Nearest => f.f32_nearest(),
+        .F32Sqrt => f.f32_sqrt(),
+        .F32Add => f.f32_add(),
+        .F32Sub => f.f32_sub(),
+        .F32Mul => f.f32_mul(),
+        .F32Div => f.f32_div(),
+        .F32Min => f.f32_min(),
+        .F32Max => f.f32_max(),
+        .F32Copysign => f.f32_copysign(),
+        .F64Abs => f.f64_abs(),
+        .F64Neg => f.f64_neg(),
+        .F64Ceil => f.f64_ceil(),
+        .F64Floor => f.f64_floor(),
+        .F64Trunc => f.f64_trunc(),
+        .F64Nearest => f.f64_nearest(),
+        .F64Sqrt => f.f64_sqrt(),
+        .F64Add => f.f64_add(),
+        .F64Sub => f.f64_sub(),
+        .F64Mul => f.f64_mul(),
+        .F64Div => f.f64_div(),
+        .F64Min => f.f64_min(),
+        .F64Max => f.f64_max(),
+        .F64Copysign => f.f64_copysign(),
+
+        .I32WrapI64 => f.i32_wrap_i64(),
+        .I32TruncF32S => f.i32_trunc_f32_s(),
+        .I32TruncF32U => f.i32_trunc_f32_u(),
+        .I32TruncF64S => f.i32_trunc_f64_s(),
+        .I32TruncF64U => f.i32_trunc_f64_u(),
+        .I64ExtendI32S => f.i64_extend_i32_s(),
+        .I64ExtendI32U => f.i64_extend_i32_u(),
+        .I64TruncF32S => f.i64_trunc_f32_s(),
+        .I64TruncF32U => f.i64_trunc_f32_u(),
+        .I64TruncF64S => f.i64_trunc_f64_s(),
+        .I64TruncF64U => f.i64_trunc_f64_u(),
+        .F32ConvertI32S => f.f32_convert_i32_s(),
+        .F32ConvertI32U => f.f32_convert_i32_u(),
+        .F32ConvertI64S => f.f32_convert_i64_s(),
+        .F32ConvertI64U => f.f32_convert_i64_u(),
+        .F32DemoteF64 => f.f32_demote_f64(),
+        .F64ConvertI32S => f.f64_convert_i32_s(),
+        .F64ConvertI32U => f.f64_convert_i32_u(),
+        .F64ConvertI64S => f.f64_convert_i64_s(),
+        .F64ConvertI64U => f.f64_convert_i64_u(),
+        .F64PromoteF32 => f.f64_promote_f32(),
+        .I32ReinterpretF32 => f.i32_reinterpret_f32(),
+        .I64ReinterpretF64 => f.i64_reinterpret_f64(),
+        .F32ReinterpretI32 => f.f32_reinterpret_i32(),
+        .F64ReinterpretI64 => f.f64_reinterpret_i64(),
+        .I32Extend8S => f.i32_extend8_s(),
+        .I32Extend16S => f.i32_extend16_s(),
+        .I64Extend8S => f.i64_extend8_s(),
+        .I64Extend16S => f.i64_extend16_s(),
+        .I64Extend32S => f.i64_extend32_s(),
+
+        .I32TruncSatF32S => f.i32_trunc_sat_f32_s(),
+        .I32TruncSatF32U => f.i32_trunc_sat_f32_u(),
+        .I32TruncSatF64S => f.i32_trunc_sat_f64_s(),
+        .I32TruncSatF64U => f.i32_trunc_sat_f64_u(),
+        .I64TruncSatF32S => f.i64_trunc_sat_f32_s(),
+        .I64TruncSatF32U => f.i64_trunc_sat_f32_u(),
+        .I64TruncSatF64S => f.i64_trunc_sat_f64_s(),
+        .I64TruncSatF64U => f.i64_trunc_sat_f64_u(),
+
+        .V128Load(m) => f.v128_load(m),
+        .V128Load8x8S(m) => f.v128_load8x8_s(m),
+        .V128Load8x8U(m) => f.v128_load8x8_u(m),
+        .V128Load16x4S(m) => f.v128_load16x4_s(m),
+        .V128Load16x4U(m) => f.v128_load16x4_u(m),
+        .V128Load32x2S(m) => f.v128_load32x2_s(m),
+        .V128Load32x2U(m) => f.v128_load32x2_u(m),
+        .V128Load8Splat(m) => f.v128_load8_splat(m),
+        .V128Load16Splat(m) => f.v128_load16_splat(m),
+        .V128Load32Splat(m) => f.v128_load32_splat(m),
+        .V128Load64Splat(m) => f.v128_load64_splat(m),
+        .V128Store(m) => f.v128_store(m),
+        .V128Const(v) => f.v128_const(v),
+        .I8x16Shuffle(lanes) => f.i8x16_shuffle(lanes),
+        .I8x16Swizzle => f.i8x16_swizzle(),
+        .I8x16Splat => f.i8x16_splat(),
+        .I16x8Splat => f.i16x8_splat(),
+        .I32x4Splat => f.i32x4_splat(),
+        .I64x2Splat => f.i64x2_splat(),
+        .F32x4Splat => f.f32x4_splat(),
+        .F64x2Splat => f.f64x2_splat(),
+        .I8x16ExtractLaneS(l) => f.i8x16_extract_lane_s(l),
+        .I8x16ExtractLaneU(l) => f.i8x16_extract_lane_u(l),
+        .I8x16ReplaceLane(l) => f.i8x16_replace_lane(l),
+        .I16x8ExtractLaneS(l) => f.i16x8_extract_lane_s(l),
+        .I16x8ExtractLaneU(l) => f.i16x8_extract_lane_u(l),
+        .I16x8ReplaceLane(l) => f.i16x8_replace_lane(l),
+        .I32x4ExtractLane(l) => f.i32x4_extract_lane(l),
+        .I32x4ReplaceLane(l) => f.i32x4_replace_lane(l),
+        .I64x2ExtractLane(l) => f.i64x2_extract_lane(l),
+        .I64x2ReplaceLane(l) => f.i64x2_replace_lane(l),
+        .F32x4ExtractLane(l) => f.f32x4_extract_lane(l),
+        .F32x4ReplaceLane(l) => f.f32x4_replace_lane(l),
+        .F64x2ExtractLane(l) => f.f64x2_extract_lane(l),
+        .F64x2ReplaceLane(l) => f.f64x2_replace_lane(l),
+        .V128Not => f.v128_not(),
+        .V128And => f.v128_and(),
+        .V128AndNot => f.v128_andnot(),
+        .V128Or => f.v128_or(),
+        .V128Xor => f.v128_xor(),
+        .V128Bitselect => f.v128_bitselect(),
+        .V128AnyTrue => f.v128_any_true(),
+        .V128Load32Zero(m) => f.v128_load32_zero(m),
+        .V128Load64Zero(m) => f.v128_load64_zero(m),
+        .I8x16Add => f.i8x16_add(),
+        .I8x16Sub => f.i8x16_sub(),
+        .I16x8Add => f.i16x8_add(),
+        .I16x8Sub => f.i16x8_sub(),
+        .I16x8Mul => f.i16x8_mul(),
+        .I32x4Abs => f.i32x4_abs(),
+        .I32x4Neg => f.i32x4_neg(),
+        .I32x4Shl => f.i32x4_shl(),
+        .I32x4ShrS => f.i32x4_shr_s(),
+        .I32x4ShrU => f.i32x4_shr_u(),
+        .I32x4Add => f.i32x4_add(),
+        .I32x4Sub => f.i32x4_sub(),
+        .I32x4Mul => f.i32x4_mul(),
+        .I32x4MinS => f.i32x4_min_s(),
+        .I32x4MinU => f.i32x4_min_u(),
+        .I32x4MaxS => f.i32x4_max_s(),
+        .I32x4MaxU => f.i32x4_max_u(),
+        .I64x2Add => f.i64x2_add(),
+        .I64x2Sub => f.i64x2_sub(),
+        .I64x2Mul => f.i64x2_mul(),
+        .F32x4Abs => f.f32x4_abs(),
+        .F32x4Neg => f.f32x4_neg(),
+        .F32x4Sqrt => f.f32x4_sqrt(),
+        .F32x4Add => f.f32x4_add(),
+        .F32x4Sub => f.f32x4_sub(),
+        .F32x4Mul => f.f32x4_mul(),
+        .F32x4Div => f.f32x4_div(),
+        .F32x4Min => f.f32x4_min(),
+        .F32x4Max => f.f32x4_max(),
+        .F64x2Add => f.f64x2_add(),
+        .F64x2Sub => f.f64x2_sub(),
+        .F64x2Mul => f.f64x2_mul(),
+        .F64x2Div => f.f64x2_div(),
+    }
+}

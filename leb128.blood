@@ -1,0 +1,303 @@
+/// WebAssembly 2.0 canonical LEB128 and binary primitive encoders over `std.bytes.Bytes`.
+///
+/// All hot-path integer encoders use `@inline(always)` 1-byte and 2-byte fast paths
+/// writing directly into pre-allocated `std.bytes.Bytes` buffers with zero intermediate copies.
+namespace wasm_encoder
+
+/// 4-byte WebAssembly binary magic header (`\0asm`).
+pub const WASM_MAGIC: [u8; 4] = [0x00u8, 0x61u8, 0x73u8, 0x6Du8]
+
+/// 4-byte WebAssembly Core Module version (`1`).
+pub const WASM_VERSION: [u8; 4] = [0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+/// 8-byte WebAssembly Core Module header (`\0asm` + version `1`).
+pub const MODULE_HEADER: [u8; 8] = [
+    0x00u8, 0x61u8, 0x73u8, 0x6Du8,
+    0x01u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+/// Official WebAssembly Core Module section identifiers (`0..=13`).
+@derive(Copy, Eq, Show)
+pub enum SectionId {
+    /// Custom section (`0`).
+    Custom
+    /// Type section (`1`).
+    Type
+    /// Import section (`2`).
+    Import
+    /// Function section (`3`).
+    Function
+    /// Table section (`4`).
+    Table
+    /// Memory section (`5`).
+    Memory
+    /// Global section (`6`).
+    Global
+    /// Export section (`7`).
+    Export
+    /// Start section (`8`).
+    Start
+    /// Element section (`9`).
+    Element
+    /// Code section (`10`).
+    Code
+    /// Data section (`11`).
+    Data
+    /// DataCount section (`12`, Bulk Memory).
+    DataCount
+    /// Tag section (`13`, Exception Handling).
+    Tag
+}
+
+/// Convert a `SectionId` to its wire byte (`0u8..=13u8`).
+@inline(always)
+pub fn SectionId.to_u8(id: SectionId) -> u8 {
+    match id {
+        .Custom => 0u8,
+        .Type => 1u8,
+        .Import => 2u8,
+        .Function => 3u8,
+        .Table => 4u8,
+        .Memory => 5u8,
+        .Global => 6u8,
+        .Export => 7u8,
+        .Start => 8u8,
+        .Element => 9u8,
+        .Code => 10u8,
+        .Data => 11u8,
+        .DataCount => 12u8,
+        .Tag => 13u8,
+    }
+}
+
+/// Return the canonical ULEB128 encoded byte length (`1..=5`) of `value`.
+@inline(always)
+pub fn u32_leb_size(value: u32) -> u64 {
+    if value < 0x80u32 {
+        1u64
+    } else if value < 0x4000u32 {
+        2u64
+    } else if value < 0x0020_0000u32 {
+        3u64
+    } else if value < 0x1000_0000u32 {
+        4u64
+    } else {
+        5u64
+    }
+}
+
+/// Return the canonical ULEB128 encoded byte length (`1..=10`) of `value`.
+@inline(always)
+pub fn u64_leb_size(value: u64) -> u64 {
+    if value < 0x80u64 {
+        return 1u64
+    }
+    if value < 0x4000u64 {
+        return 2u64
+    }
+    let v: u64 = value >> 14u64
+    let n: u64 = 2u64
+    while v != 0u64 {
+        n += 1u64
+        v = v >> 7u64
+    }
+    n
+}
+
+/// Encode an unsigned 32-bit integer as canonical ULEB128 into `out`.
+@inline(always)
+pub fn encode_u32(mut out: std.bytes.Bytes, value: u32) {
+    if value < 0x80u32 {
+        out.push_byte(value.to_u8())
+        return
+    }
+    if value < 0x4000u32 {
+        out.push_byte((value & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte((value >> 7u32).to_u8())
+        return
+    }
+    let v: u32 = value
+    while true {
+        let byte: u8 = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v == 0u32 {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+/// Encode an unsigned 64-bit integer as canonical ULEB128 into `out`.
+@inline(always)
+pub fn encode_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0x80u64 {
+        out.push_byte(value.to_u8())
+        return
+    }
+    if value < 0x4000u64 {
+        out.push_byte((value & 0x7Fu64).to_u8() | 0x80u8)
+        out.push_byte((value >> 7u64).to_u8())
+        return
+    }
+    let v: u64 = value
+    while true {
+        let byte: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+/// Encode a signed 32-bit integer as canonical SLEB128 into `out`.
+@inline(always)
+pub fn encode_i32(mut out: std.bytes.Bytes, value: i32) {
+    if value >= -64i32 && value < 64i32 {
+        out.push_byte((value & 0x7Fi32).to_u8())
+        return
+    }
+    if value >= -8192i32 && value < 8192i32 {
+        out.push_byte((value & 0x7Fi32).to_u8() | 0x80u8)
+        out.push_byte(((value >> 7i32) & 0x7Fi32).to_u8())
+        return
+    }
+    let v: i32 = value
+    while true {
+        let byte: u8 = (v & 0x7Fi32).to_u8()
+        v = v >> 7i32
+        let sign_bit: bool = (byte & 0x40u8) != 0u8
+        if (v == 0i32 && !sign_bit) || (v == -1i32 && sign_bit) {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+/// Encode a signed 64-bit integer as canonical SLEB128 into `out`.
+@inline(always)
+pub fn encode_i64(mut out: std.bytes.Bytes, value: i64) {
+    if value >= -64i64 && value < 64i64 {
+        out.push_byte((value & 0x7Fi64).to_u8())
+        return
+    }
+    if value >= -8192i64 && value < 8192i64 {
+        out.push_byte((value & 0x7Fi64).to_u8() | 0x80u8)
+        out.push_byte(((value >> 7i64) & 0x7Fi64).to_u8())
+        return
+    }
+    let v: i64 = value
+    while true {
+        let byte: u8 = (v & 0x7Fi64).to_u8()
+        v = v >> 7i64
+        let sign_bit: bool = (byte & 0x40u8) != 0u8
+        if (v == 0i64 && !sign_bit) || (v == -1i64 && sign_bit) {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+/// Encode a signed 33-bit integer (`s33`, used for `BlockType.FunctionType` and concrete
+/// `HeapType` indices) as canonical SLEB128 into `out`.
+@inline(always)
+pub fn encode_s33(mut out: std.bytes.Bytes, value: i64) {
+    encode_i64(mut out, value)
+}
+
+/// Encode an IEEE-754 `f32` in little-endian wire order (4 bytes).
+@inline(always)
+pub fn encode_f32(mut out: std.bytes.Bytes, value: f32) {
+    out.push_u32_le(value.to_bits())
+}
+
+/// Encode raw IEEE-754 `f32` bit pattern in little-endian wire order (4 bytes).
+@inline(always)
+pub fn encode_f32_bits(mut out: std.bytes.Bytes, bits: u32) {
+    out.push_u32_le(bits)
+}
+
+/// Encode an IEEE-754 `f64` in little-endian wire order (8 bytes).
+@inline(always)
+pub fn encode_f64(mut out: std.bytes.Bytes, value: f64) {
+    out.push_u64_le(value.to_bits())
+}
+
+/// Encode raw IEEE-754 `f64` bit pattern in little-endian wire order (8 bytes).
+@inline(always)
+pub fn encode_f64_bits(mut out: std.bytes.Bytes, bits: u64) {
+    out.push_u64_le(bits)
+}
+
+/// Encode a 128-bit SIMD `v128` immediate from 16 little-endian bytes.
+@inline(always)
+pub fn encode_v128(mut out: std.bytes.Bytes, bytes: [u8; 16]) {
+    out.push_bytes(bytes)
+}
+
+/// Encode a 128-bit SIMD `v128` immediate from low and high `u64` halves in little-endian order.
+@inline(always)
+pub fn encode_v128_u64x2(mut out: std.bytes.Bytes, lo: u64, hi: u64) {
+    out.push_u64_le(lo)
+    out.push_u64_le(hi)
+}
+
+/// Encode a UTF-8 WebAssembly name (`u32_leb(byte_len)` + UTF-8 bytes).
+@inline(always)
+pub fn encode_name(mut out: std.bytes.Bytes, name: str) {
+    encode_u32(mut out, name.len().to_u32())
+    out.push_str(name)
+}
+
+/// Encode a UTF-8 WebAssembly name directly from a validated UTF-8 byte slice.
+@inline(always)
+pub fn encode_name_bytes(mut out: std.bytes.Bytes, name_bytes: [u8]) {
+    encode_u32(mut out, name_bytes.len().to_u32())
+    out.push_bytes(name_bytes)
+}
+
+/// Encode a WebAssembly byte vector (`u32_leb(len)` + raw bytes).
+@inline(always)
+pub fn encode_byte_vec(mut out: std.bytes.Bytes, bytes: [u8]) {
+    encode_u32(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+/// Encode a WebAssembly vector of `u32` values (`u32_leb(count)` + ULEB128 items).
+pub fn encode_u32_vec(mut out: std.bytes.Bytes, items: [u32]) {
+    let n: u64 = items.len()
+    encode_u32(mut out, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        encode_u32(mut out, items[i])
+        i += 1u64
+    }
+}
+
+/// Encode a raw WebAssembly section (`section_id`, `u32_leb(payload.len)`, `payload`).
+@inline(always)
+pub fn encode_raw_section(mut out: std.bytes.Bytes, section_id: u8, payload: [u8]) {
+    out.push_byte(section_id)
+    encode_u32(mut out, payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+/// Encode a vector-bodied WebAssembly section (`section_id`, total payload size, `count`, `body`)
+/// directly into `out` without copying `body` into an intermediate buffer.
+@inline(always)
+pub fn encode_counted_section(
+    mut out: std.bytes.Bytes,
+    section_id: u8,
+    count: u32,
+    body: [u8],
+) {
+    let total_size: u64 = u32_leb_size(count) + body.len()
+    out.push_byte(section_id)
+    encode_u32(mut out, total_size.to_u32())
+    encode_u32(mut out, count)
+    out.push_bytes(body)
+}

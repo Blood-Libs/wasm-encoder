@@ -1,0 +1,1300 @@
+/// WebAssembly 2.0 Core Module and Section Builders (`Module` plus all 13 standard
+/// sections, `TagSection`, `CustomSection`, `NameSection`, and `ProducersSection`).
+///
+/// Every section builder encodes directly into pre-allocated `std.bytes.Bytes` buffers,
+/// supports `.clear()` for zero-reallocation buffer reuse, and produces bit-for-bit
+/// identical output to `bytecodealliance/wasm-tools` `wasm-encoder` v0.264.0.
+namespace wasm_encoder
+
+// ===========================================================================
+// 1. CustomSection (id = 0)
+// ===========================================================================
+
+/// Arbitrary WebAssembly custom section (`id = 0`).
+pub struct CustomSection {
+    /// Custom section name (UTF-8).
+    pub name: str
+    /// Arbitrary raw payload bytes.
+    pub data: Vec<u8>
+}
+
+/// Create an owned `CustomSection` copying `data`.
+pub fn CustomSection.new(name: str, data: [u8]) -> CustomSection {
+    let v: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    v.push_bytes(data)
+    CustomSection { name: name.clone(), data: v }
+}
+
+/// Encode a `CustomSection` directly into `out` without extra buffer copies.
+pub fn CustomSection.encode_into(cs: CustomSection, mut out: std.bytes.Bytes) {
+    encode_custom_section_str(mut out, cs.name, cs.data.view_of())
+}
+
+/// Encode a custom section (`id = 0`) from a `str` name and borrowed `data` slice directly into `out`.
+@inline(always)
+pub fn encode_custom_section_str(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    let name_len: u64 = name.len()
+    let total_size: u64 = u32_leb_size(name_len.to_u32()) + name_len + data.len()
+    out.push_byte(0u8)
+    encode_u32(mut out, total_size.to_u32())
+    encode_u32(mut out, name_len.to_u32())
+    out.push_str(name)
+    out.push_bytes(data)
+}
+
+/// Encode a custom section (`id = 0`) from validated UTF-8 `name_bytes` and borrowed `data` directly into `out`.
+@inline(always)
+pub fn encode_custom_section_bytes(mut out: std.bytes.Bytes, name_bytes: [u8], data: [u8]) {
+    let name_len: u64 = name_bytes.len()
+    let total_size: u64 = u32_leb_size(name_len.to_u32()) + name_len + data.len()
+    out.push_byte(0u8)
+    encode_u32(mut out, total_size.to_u32())
+    encode_u32(mut out, name_len.to_u32())
+    out.push_bytes(name_bytes)
+    out.push_bytes(data)
+}
+
+// ===========================================================================
+// 2. NameSection (Custom "name" section)
+// ===========================================================================
+
+/// One-level index-to-name map for `NameSection` subsections.
+pub struct NameMap {
+    priv buf: std.bytes.Bytes
+    priv count: u32
+}
+
+/// Create an empty `NameMap`.
+pub fn NameMap.new() -> NameMap {
+    NameMap.with_capacity(64u64)
+}
+
+/// Create an empty `NameMap` with pre-allocated capacity `cap`.
+pub fn NameMap.with_capacity(cap: u64) -> NameMap {
+    NameMap { buf: std.bytes.Bytes.with_capacity(cap), count: 0u32 }
+}
+
+/// Clear this `NameMap` in place for buffer reuse.
+pub fn NameMap.clear(mut nm: NameMap) {
+    nm.buf.clear()
+    nm.count = 0u32
+}
+
+/// Number of named entries in this map.
+@inline(always)
+pub fn NameMap.len(nm: NameMap) -> u32 { nm.count }
+
+/// Return true if no names have been added.
+@inline(always)
+pub fn NameMap.is_empty(nm: NameMap) -> bool { nm.count == 0u32 }
+
+/// Append an `(index, name)` entry (indices should be in ascending order).
+pub fn NameMap.append(mut nm: NameMap, idx: u32, name: str) {
+    encode_u32(mut nm.buf, idx)
+    encode_name(mut nm.buf, name)
+    nm.count += 1u32
+}
+
+/// Append an `(index, name_bytes)` entry directly from validated UTF-8 bytes.
+pub fn NameMap.append_bytes(mut nm: NameMap, idx: u32, name_bytes: [u8]) {
+    encode_u32(mut nm.buf, idx)
+    encode_name_bytes(mut nm.buf, name_bytes)
+    nm.count += 1u32
+}
+
+/// Encoded byte size of this `NameMap` (`u32_leb(count) + entries`).
+@inline(always)
+pub fn NameMap.encoded_size(nm: NameMap) -> u64 {
+    u32_leb_size(nm.count) + nm.buf.len()
+}
+
+/// Encode this `NameMap` into `out`.
+@inline(always)
+pub fn NameMap.encode_into(nm: NameMap, mut out: std.bytes.Bytes) {
+    encode_u32(mut out, nm.count)
+    out.push_bytes(nm.buf.view_of())
+}
+
+/// Two-level indirect name map (e.g. function index -> local index -> name) for `NameSection`.
+pub struct IndirectNameMap {
+    priv buf: std.bytes.Bytes
+    priv count: u32
+}
+
+/// Create an empty `IndirectNameMap`.
+pub fn IndirectNameMap.new() -> IndirectNameMap {
+    IndirectNameMap.with_capacity(64u64)
+}
+
+/// Create an empty `IndirectNameMap` with pre-allocated capacity `cap`.
+pub fn IndirectNameMap.with_capacity(cap: u64) -> IndirectNameMap {
+    IndirectNameMap { buf: std.bytes.Bytes.with_capacity(cap), count: 0u32 }
+}
+
+/// Clear this `IndirectNameMap` in place for buffer reuse.
+pub fn IndirectNameMap.clear(mut inm: IndirectNameMap) {
+    inm.buf.clear()
+    inm.count = 0u32
+}
+
+/// Number of outer index entries in this map.
+@inline(always)
+pub fn IndirectNameMap.len(inm: IndirectNameMap) -> u32 { inm.count }
+
+/// Return true if no entries have been added.
+@inline(always)
+pub fn IndirectNameMap.is_empty(inm: IndirectNameMap) -> bool { inm.count == 0u32 }
+
+/// Append an outer index and its inner `NameMap`.
+pub fn IndirectNameMap.append(mut inm: IndirectNameMap, idx: u32, names: NameMap) {
+    encode_u32(mut inm.buf, idx)
+    names.encode_into(mut inm.buf)
+    inm.count += 1u32
+}
+
+/// Encoded byte size of this `IndirectNameMap`.
+@inline(always)
+pub fn IndirectNameMap.encoded_size(inm: IndirectNameMap) -> u64 {
+    u32_leb_size(inm.count) + inm.buf.len()
+}
+
+/// Encode this `IndirectNameMap` into `out`.
+@inline(always)
+pub fn IndirectNameMap.encode_into(inm: IndirectNameMap, mut out: std.bytes.Bytes) {
+    encode_u32(mut out, inm.count)
+    out.push_bytes(inm.buf.view_of())
+}
+
+/// Encoder for the standard WebAssembly custom `name` section (subsections `0..=11`).
+pub struct NameSection {
+    priv buf: std.bytes.Bytes
+}
+
+/// Create an empty `NameSection`.
+pub fn NameSection.new() -> NameSection {
+    NameSection.with_capacity(128u64)
+}
+
+/// Create an empty `NameSection` with pre-allocated capacity `cap`.
+pub fn NameSection.with_capacity(cap: u64) -> NameSection {
+    NameSection { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Clear this `NameSection` in place for buffer reuse.
+pub fn NameSection.clear(mut ns: NameSection) {
+    ns.buf.clear()
+}
+
+/// Return true if no subsections have been written.
+@inline(always)
+pub fn NameSection.is_empty(ns: NameSection) -> bool {
+    ns.buf.len() == 0u64
+}
+
+priv fn NameSection.subsection_header(mut ns: NameSection, sub_id: u8, payload_len: u64) {
+    ns.buf.push_byte(sub_id)
+    encode_u32(mut ns.buf, payload_len.to_u32())
+}
+
+/// Append the module name subsection (`id = 0`).
+pub fn NameSection.module(mut ns: NameSection, name: str) {
+    let nlen: u64 = name.len()
+    ns.subsection_header(0u8, u32_leb_size(nlen.to_u32()) + nlen)
+    encode_name(mut ns.buf, name)
+}
+
+/// Append the module name subsection (`id = 0`) from validated UTF-8 bytes.
+pub fn NameSection.module_bytes(mut ns: NameSection, name_bytes: [u8]) {
+    let nlen: u64 = name_bytes.len()
+    ns.subsection_header(0u8, u32_leb_size(nlen.to_u32()) + nlen)
+    encode_name_bytes(mut ns.buf, name_bytes)
+}
+
+/// Append the function names subsection (`id = 1`).
+pub fn NameSection.functions(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(1u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the local names subsection (`id = 2`).
+pub fn NameSection.locals(mut ns: NameSection, names: IndirectNameMap) {
+    ns.subsection_header(2u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the label names subsection (`id = 3`).
+pub fn NameSection.labels(mut ns: NameSection, names: IndirectNameMap) {
+    ns.subsection_header(3u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the type names subsection (`id = 4`).
+pub fn NameSection.types(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(4u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the table names subsection (`id = 5`).
+pub fn NameSection.tables(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(5u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the memory names subsection (`id = 6`).
+pub fn NameSection.memories(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(6u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the global names subsection (`id = 7`).
+pub fn NameSection.globals(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(7u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the element segment names subsection (`id = 8`).
+pub fn NameSection.elements(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(8u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the data segment names subsection (`id = 9`).
+pub fn NameSection.data(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(9u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the struct/GC field names subsection (`id = 10`).
+pub fn NameSection.fields(mut ns: NameSection, names: IndirectNameMap) {
+    ns.subsection_header(10u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append the tag names subsection (`id = 11`).
+pub fn NameSection.tags(mut ns: NameSection, names: NameMap) {
+    ns.subsection_header(11u8, names.encoded_size())
+    names.encode_into(mut ns.buf)
+}
+
+/// Append an arbitrary raw subsection (`sub_id`, `len(data)`, `data`).
+pub fn NameSection.raw(mut ns: NameSection, sub_id: u8, data: [u8]) {
+    ns.subsection_header(sub_id, data.len())
+    ns.buf.push_bytes(data)
+}
+
+/// Encode this `NameSection` as a custom `"name"` section directly into `out`.
+pub fn NameSection.encode_into(ns: NameSection, mut out: std.bytes.Bytes) {
+    encode_custom_section_str(mut out, "name", ns.buf.view_of())
+}
+
+// ===========================================================================
+// 3. ProducersSection (Custom "producers" section)
+// ===========================================================================
+
+/// Field values builder for the WebAssembly `producers` custom section.
+pub struct ProducersField {
+    priv buf: std.bytes.Bytes
+    priv num_values: u32
+}
+
+/// Create an empty `ProducersField`.
+pub fn ProducersField.new() -> ProducersField {
+    ProducersField { buf: std.bytes.Bytes.with_capacity(64u64), num_values: 0u32 }
+}
+
+/// Clear this `ProducersField` in place for buffer reuse.
+pub fn ProducersField.clear(mut pf: ProducersField) {
+    pf.buf.clear()
+    pf.num_values = 0u32
+}
+
+/// Append a `(name, version)` pair to this producers field.
+pub fn ProducersField.value(mut pf: ProducersField, name: str, version: str) {
+    encode_name(mut pf.buf, name)
+    encode_name(mut pf.buf, version)
+    pf.num_values += 1u32
+}
+
+/// Append a `(name_bytes, version_bytes)` pair directly from validated UTF-8 bytes.
+pub fn ProducersField.value_bytes(mut pf: ProducersField, name: [u8], version: [u8]) {
+    encode_name_bytes(mut pf.buf, name)
+    encode_name_bytes(mut pf.buf, version)
+    pf.num_values += 1u32
+}
+
+/// Encode this `ProducersField` into `out`.
+pub fn ProducersField.encode_into(pf: ProducersField, mut out: std.bytes.Bytes) {
+    encode_u32(mut out, pf.num_values)
+    out.push_bytes(pf.buf.view_of())
+}
+
+/// Encoder for the WebAssembly tool-conventions `producers` custom section.
+pub struct ProducersSection {
+    priv buf: std.bytes.Bytes
+    priv num_fields: u32
+}
+
+/// Create an empty `ProducersSection`.
+pub fn ProducersSection.new() -> ProducersSection {
+    ProducersSection { buf: std.bytes.Bytes.with_capacity(64u64), num_fields: 0u32 }
+}
+
+/// Clear this `ProducersSection` in place for buffer reuse.
+pub fn ProducersSection.clear(mut ps: ProducersSection) {
+    ps.buf.clear()
+    ps.num_fields = 0u32
+}
+
+/// Append a named field (e.g. `"language"`, `"processed-by"`, `"sdk"`) to this section.
+pub fn ProducersSection.field(mut ps: ProducersSection, name: str, values: ProducersField) {
+    encode_name(mut ps.buf, name)
+    values.encode_into(mut ps.buf)
+    ps.num_fields += 1u32
+}
+
+/// Encode this `ProducersSection` as a custom `"producers"` section directly into `out`.
+pub fn ProducersSection.encode_into(ps: ProducersSection, mut out: std.bytes.Bytes) {
+    let payload_len: u64 = u32_leb_size(ps.num_fields) + ps.buf.len()
+    // "producers" is 9 bytes; u32_leb_size(9) == 1
+    let total_size: u64 = 1u64 + 9u64 + payload_len
+    out.push_byte(0u8)
+    encode_u32(mut out, total_size.to_u32())
+    out.push_byte(9u8)
+    out.push_str("producers")
+    encode_u32(mut out, ps.num_fields)
+    out.push_bytes(ps.buf.view_of())
+}
+
+// ===========================================================================
+// 4. TypeSection (id = 1)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Type section (`id = 1`).
+pub struct TypeSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `TypeSection`.
+pub fn TypeSection.new() -> TypeSection {
+    TypeSection.with_capacity(128u64)
+}
+
+/// Create an empty `TypeSection` with pre-allocated capacity `cap`.
+pub fn TypeSection.with_capacity(cap: u64) -> TypeSection {
+    TypeSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `TypeSection` in place for buffer reuse.
+pub fn TypeSection.clear(mut ts: TypeSection) {
+    ts.buf.clear()
+    ts.num_added = 0u32
+}
+
+/// Number of types defined in this section.
+@inline(always)
+pub fn TypeSection.len(ts: TypeSection) -> u32 { ts.num_added }
+
+/// Return true if no types have been added.
+@inline(always)
+pub fn TypeSection.is_empty(ts: TypeSection) -> bool { ts.num_added == 0u32 }
+
+/// Define a core function type `func (param params*) (result results*)` (`0x60`).
+pub fn TypeSection.function(mut ts: TypeSection, params: [ValType], results: [ValType]) {
+    ts.buf.push_byte(0x60u8)
+    let np: u64 = params.len()
+    encode_u32(mut ts.buf, np.to_u32())
+    let i: u64 = 0u64
+    while i < np {
+        params[i].encode_into(mut ts.buf)
+        i += 1u64
+    }
+    let nr: u64 = results.len()
+    encode_u32(mut ts.buf, nr.to_u32())
+    let j: u64 = 0u64
+    while j < nr {
+        results[j].encode_into(mut ts.buf)
+        j += 1u64
+    }
+    ts.num_added += 1u32
+}
+
+/// Define a core function type from a `FuncType` struct.
+pub fn TypeSection.func_type(mut ts: TypeSection, ft: FuncType) {
+    ts.function(ft.params.view_of(), ft.results.view_of())
+}
+
+/// Encode this `TypeSection` (including section id `1` and size) directly into `out`.
+pub fn TypeSection.encode_into(ts: TypeSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 1u8, ts.num_added, ts.buf.view_of())
+}
+
+// ===========================================================================
+// 5. ImportSection (id = 2)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Import section (`id = 2`).
+pub struct ImportSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `ImportSection`.
+pub fn ImportSection.new() -> ImportSection {
+    ImportSection.with_capacity(128u64)
+}
+
+/// Create an empty `ImportSection` with pre-allocated capacity `cap`.
+pub fn ImportSection.with_capacity(cap: u64) -> ImportSection {
+    ImportSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `ImportSection` in place for buffer reuse.
+pub fn ImportSection.clear(mut s: ImportSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of imports defined in this section.
+@inline(always)
+pub fn ImportSection.len(s: ImportSection) -> u32 { s.num_added }
+
+/// Return true if no imports have been added.
+@inline(always)
+pub fn ImportSection.is_empty(s: ImportSection) -> bool { s.num_added == 0u32 }
+
+/// Define an import `(module, name, ty)` in this section.
+pub fn ImportSection.import(mut s: ImportSection, module: str, name: str, ty: EntityType) {
+    encode_name(mut s.buf, module)
+    encode_name(mut s.buf, name)
+    ty.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Define an import directly from validated UTF-8 `module_bytes` and `name_bytes`.
+pub fn ImportSection.import_bytes(
+    mut s: ImportSection,
+    module_bytes: [u8],
+    name_bytes: [u8],
+    ty: EntityType,
+) {
+    encode_name_bytes(mut s.buf, module_bytes)
+    encode_name_bytes(mut s.buf, name_bytes)
+    ty.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Encode this `ImportSection` (id `2`) directly into `out`.
+pub fn ImportSection.encode_into(s: ImportSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 2u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 6. FunctionSection (id = 3)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Function section (`id = 3`).
+pub struct FunctionSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `FunctionSection`.
+pub fn FunctionSection.new() -> FunctionSection {
+    FunctionSection.with_capacity(64u64)
+}
+
+/// Create an empty `FunctionSection` with pre-allocated capacity `cap`.
+pub fn FunctionSection.with_capacity(cap: u64) -> FunctionSection {
+    FunctionSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `FunctionSection` in place for buffer reuse.
+pub fn FunctionSection.clear(mut s: FunctionSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of functions declared in this section.
+@inline(always)
+pub fn FunctionSection.len(s: FunctionSection) -> u32 { s.num_added }
+
+/// Return true if no functions have been added.
+@inline(always)
+pub fn FunctionSection.is_empty(s: FunctionSection) -> bool { s.num_added == 0u32 }
+
+/// Declare a defined function referencing `type_index` in the `TypeSection`.
+@inline(always)
+pub fn FunctionSection.function(mut s: FunctionSection, type_index: u32) {
+    encode_u32(mut s.buf, type_index)
+    s.num_added += 1u32
+}
+
+/// Encode this `FunctionSection` (id `3`) directly into `out`.
+pub fn FunctionSection.encode_into(s: FunctionSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 3u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 7. TableSection (id = 4)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Table section (`id = 4`).
+pub struct TableSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `TableSection`.
+pub fn TableSection.new() -> TableSection {
+    TableSection.with_capacity(32u64)
+}
+
+/// Create an empty `TableSection` with pre-allocated capacity `cap`.
+pub fn TableSection.with_capacity(cap: u64) -> TableSection {
+    TableSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `TableSection` in place for buffer reuse.
+pub fn TableSection.clear(mut s: TableSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of tables defined in this section.
+@inline(always)
+pub fn TableSection.len(s: TableSection) -> u32 { s.num_added }
+
+/// Return true if no tables have been added.
+@inline(always)
+pub fn TableSection.is_empty(s: TableSection) -> bool { s.num_added == 0u32 }
+
+/// Define a table with `table_type`.
+pub fn TableSection.table(mut s: TableSection, table_type: TableType) {
+    table_type.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Define a table with an explicit `ConstExpr` initializer (function-references proposal).
+pub fn TableSection.table_with_init(mut s: TableSection, table_type: TableType, init: ConstExpr) {
+    s.buf.push_byte(0x40u8)
+    s.buf.push_byte(0x00u8)
+    table_type.encode_into(mut s.buf)
+    init.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Encode this `TableSection` (id `4`) directly into `out`.
+pub fn TableSection.encode_into(s: TableSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 4u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 8. MemorySection (id = 5)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Memory section (`id = 5`).
+pub struct MemorySection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `MemorySection`.
+pub fn MemorySection.new() -> MemorySection {
+    MemorySection.with_capacity(32u64)
+}
+
+/// Create an empty `MemorySection` with pre-allocated capacity `cap`.
+pub fn MemorySection.with_capacity(cap: u64) -> MemorySection {
+    MemorySection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `MemorySection` in place for buffer reuse.
+pub fn MemorySection.clear(mut s: MemorySection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of memories defined in this section.
+@inline(always)
+pub fn MemorySection.len(s: MemorySection) -> u32 { s.num_added }
+
+/// Return true if no memories have been added.
+@inline(always)
+pub fn MemorySection.is_empty(s: MemorySection) -> bool { s.num_added == 0u32 }
+
+/// Define a linear memory with `memory_type`.
+pub fn MemorySection.memory(mut s: MemorySection, memory_type: MemoryType) {
+    memory_type.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Encode this `MemorySection` (id `5`) directly into `out`.
+pub fn MemorySection.encode_into(s: MemorySection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 5u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 9. GlobalSection (id = 6)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Global section (`id = 6`).
+pub struct GlobalSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `GlobalSection`.
+pub fn GlobalSection.new() -> GlobalSection {
+    GlobalSection.with_capacity(64u64)
+}
+
+/// Create an empty `GlobalSection` with pre-allocated capacity `cap`.
+pub fn GlobalSection.with_capacity(cap: u64) -> GlobalSection {
+    GlobalSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `GlobalSection` in place for buffer reuse.
+pub fn GlobalSection.clear(mut s: GlobalSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of globals defined in this section.
+@inline(always)
+pub fn GlobalSection.len(s: GlobalSection) -> u32 { s.num_added }
+
+/// Return true if no globals have been added.
+@inline(always)
+pub fn GlobalSection.is_empty(s: GlobalSection) -> bool { s.num_added == 0u32 }
+
+/// Define a global with `global_type` and `init_expr`.
+pub fn GlobalSection.global(mut s: GlobalSection, global_type: GlobalType, init_expr: ConstExpr) {
+    global_type.encode_into(mut s.buf)
+    init_expr.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Append a pre-encoded raw global entry.
+pub fn GlobalSection.raw(mut s: GlobalSection, data: [u8]) {
+    s.buf.push_bytes(data)
+    s.num_added += 1u32
+}
+
+/// Encode this `GlobalSection` (id `6`) directly into `out`.
+pub fn GlobalSection.encode_into(s: GlobalSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 6u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 10. ExportSection (id = 7)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Export section (`id = 7`).
+pub struct ExportSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `ExportSection`.
+pub fn ExportSection.new() -> ExportSection {
+    ExportSection.with_capacity(128u64)
+}
+
+/// Create an empty `ExportSection` with pre-allocated capacity `cap`.
+pub fn ExportSection.with_capacity(cap: u64) -> ExportSection {
+    ExportSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `ExportSection` in place for buffer reuse.
+pub fn ExportSection.clear(mut s: ExportSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of exports defined in this section.
+@inline(always)
+pub fn ExportSection.len(s: ExportSection) -> u32 { s.num_added }
+
+/// Return true if no exports have been added.
+@inline(always)
+pub fn ExportSection.is_empty(s: ExportSection) -> bool { s.num_added == 0u32 }
+
+/// Define an export `(name, kind, index)` in this section.
+pub fn ExportSection.export(mut s: ExportSection, name: str, kind: ExportKind, index: u32) {
+    encode_name(mut s.buf, name)
+    s.buf.push_byte(kind.to_u8())
+    encode_u32(mut s.buf, index)
+    s.num_added += 1u32
+}
+
+/// Define an export directly from validated UTF-8 `name_bytes`.
+pub fn ExportSection.export_bytes(
+    mut s: ExportSection,
+    name_bytes: [u8],
+    kind: ExportKind,
+    index: u32,
+) {
+    encode_name_bytes(mut s.buf, name_bytes)
+    s.buf.push_byte(kind.to_u8())
+    encode_u32(mut s.buf, index)
+    s.num_added += 1u32
+}
+
+/// Encode this `ExportSection` (id `7`) directly into `out`.
+pub fn ExportSection.encode_into(s: ExportSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 7u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 11. StartSection (id = 8)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Start section (`id = 8`).
+@derive(Copy, Eq, Show)
+pub struct StartSection {
+    /// Function index invoked automatically upon module instantiation.
+    pub function_index: u32
+}
+
+/// Create a `StartSection` referencing `function_index`.
+@inline(always)
+pub fn StartSection.new(function_index: u32) -> StartSection {
+    StartSection { function_index }
+}
+
+/// Encode this `StartSection` (id `8`) directly into `out`.
+@inline(always)
+pub fn StartSection.encode_into(s: StartSection, mut out: std.bytes.Bytes) {
+    out.push_byte(8u8)
+    encode_u32(mut out, u32_leb_size(s.function_index).to_u32())
+    encode_u32(mut out, s.function_index)
+}
+
+// ===========================================================================
+// 12. ElementSection (id = 9)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Element section (`id = 9`), supporting Active
+/// (MVP table 0 shorthand and explicit table index), Passive, and Declarative
+/// segments with either function indices or constant expressions.
+pub struct ElementSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `ElementSection`.
+pub fn ElementSection.new() -> ElementSection {
+    ElementSection.with_capacity(64u64)
+}
+
+/// Create an empty `ElementSection` with pre-allocated capacity `cap`.
+pub fn ElementSection.with_capacity(cap: u64) -> ElementSection {
+    ElementSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `ElementSection` in place for buffer reuse.
+pub fn ElementSection.clear(mut s: ElementSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of element segments in this section.
+@inline(always)
+pub fn ElementSection.len(s: ElementSection) -> u32 { s.num_added }
+
+/// Return true if no element segments have been added.
+@inline(always)
+pub fn ElementSection.is_empty(s: ElementSection) -> bool { s.num_added == 0u32 }
+
+/// Append an active element segment populated with function indices.
+///
+/// Mirrors `wasm-encoder`: `table = .None` uses the compact MVP `0x00` encoding targeting
+/// table `0`; `table = .Some(t)` uses the explicit `0x02` bulk-memory encoding with `elemkind 0x00`.
+pub fn ElementSection.active_functions(
+    mut s: ElementSection,
+    table: Option<u32>,
+    offset: ConstExpr,
+    func_indices: [u32],
+) {
+    match table {
+        .None => {
+            s.buf.push_byte(0x00u8)
+            offset.encode_into(mut s.buf)
+            encode_u32_vec(mut s.buf, func_indices)
+        },
+        .Some(t) => {
+            s.buf.push_byte(0x02u8)
+            encode_u32(mut s.buf, t)
+            offset.encode_into(mut s.buf)
+            s.buf.push_byte(0x00u8) // elemkind == funcref
+            encode_u32_vec(mut s.buf, func_indices)
+        },
+    }
+    s.num_added += 1u32
+}
+
+/// Append an active element segment populated with `ConstExpr` reference expressions.
+///
+/// Mirrors `wasm-encoder`: `table = .None` with `RefType.funcref()` uses the compact `0x04`
+/// encoding; all other combinations use `0x06` with explicit table index and `RefType`.
+pub fn ElementSection.active_expressions(
+    mut s: ElementSection,
+    table: Option<u32>,
+    offset: ConstExpr,
+    elem_type: RefType,
+    exprs: [ConstExpr],
+) {
+    let encode_type: bool = match table {
+        .None => {
+            if elem_type.is_funcref() {
+                s.buf.push_byte(0x04u8)
+                false
+            } else {
+                s.buf.push_byte(0x06u8)
+                encode_u32(mut s.buf, 0u32)
+                true
+            }
+        },
+        .Some(t) => {
+            s.buf.push_byte(0x06u8)
+            encode_u32(mut s.buf, t)
+            true
+        },
+    }
+    offset.encode_into(mut s.buf)
+    if encode_type {
+        elem_type.encode_into(mut s.buf)
+    }
+    let n: u64 = exprs.len()
+    encode_u32(mut s.buf, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        exprs[i].encode_into(mut s.buf)
+        i += 1u64
+    }
+    s.num_added += 1u32
+}
+
+/// Append a passive element segment (`0x01`) of function indices.
+pub fn ElementSection.passive_functions(mut s: ElementSection, func_indices: [u32]) {
+    s.buf.push_byte(0x01u8)
+    s.buf.push_byte(0x00u8) // elemkind == funcref
+    encode_u32_vec(mut s.buf, func_indices)
+    s.num_added += 1u32
+}
+
+/// Append a passive element segment (`0x05`) of `ConstExpr` reference expressions.
+pub fn ElementSection.passive_expressions(
+    mut s: ElementSection,
+    elem_type: RefType,
+    exprs: [ConstExpr],
+) {
+    s.buf.push_byte(0x05u8)
+    elem_type.encode_into(mut s.buf)
+    let n: u64 = exprs.len()
+    encode_u32(mut s.buf, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        exprs[i].encode_into(mut s.buf)
+        i += 1u64
+    }
+    s.num_added += 1u32
+}
+
+/// Append a declarative element segment (`0x03`) of function indices.
+pub fn ElementSection.declared_functions(mut s: ElementSection, func_indices: [u32]) {
+    s.buf.push_byte(0x03u8)
+    s.buf.push_byte(0x00u8) // elemkind == funcref
+    encode_u32_vec(mut s.buf, func_indices)
+    s.num_added += 1u32
+}
+
+/// Append a declarative element segment (`0x07`) of `ConstExpr` reference expressions.
+pub fn ElementSection.declared_expressions(
+    mut s: ElementSection,
+    elem_type: RefType,
+    exprs: [ConstExpr],
+) {
+    s.buf.push_byte(0x07u8)
+    elem_type.encode_into(mut s.buf)
+    let n: u64 = exprs.len()
+    encode_u32(mut s.buf, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        exprs[i].encode_into(mut s.buf)
+        i += 1u64
+    }
+    s.num_added += 1u32
+}
+
+/// Append a pre-encoded raw element segment.
+pub fn ElementSection.raw(mut s: ElementSection, raw_segment: [u8]) {
+    s.buf.push_bytes(raw_segment)
+    s.num_added += 1u32
+}
+
+/// Encode this `ElementSection` (id `9`) directly into `out`.
+pub fn ElementSection.encode_into(s: ElementSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 9u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 13. CodeSection (id = 10)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Code section (`id = 10`).
+pub struct CodeSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `CodeSection`.
+pub fn CodeSection.new() -> CodeSection {
+    CodeSection.with_capacity(512u64)
+}
+
+/// Create an empty `CodeSection` with pre-allocated capacity `cap`.
+pub fn CodeSection.with_capacity(cap: u64) -> CodeSection {
+    CodeSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `CodeSection` in place for buffer reuse.
+pub fn CodeSection.clear(mut s: CodeSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of function bodies in this section.
+@inline(always)
+pub fn CodeSection.len(s: CodeSection) -> u32 { s.num_added }
+
+/// Accumulated encoded byte length of all function bodies (excluding section count header).
+@inline(always)
+pub fn CodeSection.byte_len(s: CodeSection) -> u64 { s.buf.len() }
+
+/// Return true if no function bodies have been added.
+@inline(always)
+pub fn CodeSection.is_empty(s: CodeSection) -> bool { s.num_added == 0u32 }
+
+/// Append an encoded `Function` body (with automatic byte-length prefix) into this section.
+@inline(always)
+pub fn CodeSection.function(mut s: CodeSection, f: Function) {
+    f.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Append a raw un-prefixed function body slice (its LEB128 length prefix is prepended automatically).
+@inline(always)
+pub fn CodeSection.raw(mut s: CodeSection, raw_body: [u8]) {
+    encode_byte_vec(mut s.buf, raw_body)
+    s.num_added += 1u32
+}
+
+/// Encode this `CodeSection` (id `10`) directly into `out`.
+pub fn CodeSection.encode_into(s: CodeSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 10u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 14. DataSection (id = 11) & DataCountSection (id = 12)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Data section (`id = 11`).
+pub struct DataSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `DataSection`.
+pub fn DataSection.new() -> DataSection {
+    DataSection.with_capacity(256u64)
+}
+
+/// Create an empty `DataSection` with pre-allocated capacity `cap`.
+pub fn DataSection.with_capacity(cap: u64) -> DataSection {
+    DataSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `DataSection` in place for buffer reuse.
+pub fn DataSection.clear(mut s: DataSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of data segments in this section.
+@inline(always)
+pub fn DataSection.len(s: DataSection) -> u32 { s.num_added }
+
+/// Return true if no data segments have been added.
+@inline(always)
+pub fn DataSection.is_empty(s: DataSection) -> bool { s.num_added == 0u32 }
+
+/// Append an active data segment targeting `memory_index` at `offset` (`0x00` for mem `0`, `0x02` otherwise).
+pub fn DataSection.active(
+    mut s: DataSection,
+    memory_index: u32,
+    offset: ConstExpr,
+    data: [u8],
+) {
+    if memory_index == 0u32 {
+        s.buf.push_byte(0x00u8)
+        offset.encode_into(mut s.buf)
+    } else {
+        s.buf.push_byte(0x02u8)
+        encode_u32(mut s.buf, memory_index)
+        offset.encode_into(mut s.buf)
+    }
+    encode_byte_vec(mut s.buf, data)
+    s.num_added += 1u32
+}
+
+/// Append a passive data segment (`0x01`, Bulk Memory).
+pub fn DataSection.passive(mut s: DataSection, data: [u8]) {
+    s.buf.push_byte(0x01u8)
+    encode_byte_vec(mut s.buf, data)
+    s.num_added += 1u32
+}
+
+/// Append a pre-encoded raw data segment.
+pub fn DataSection.raw(mut s: DataSection, raw_segment: [u8]) {
+    s.buf.push_bytes(raw_segment)
+    s.num_added += 1u32
+}
+
+/// Encode this `DataSection` (id `11`) directly into `out`.
+pub fn DataSection.encode_into(s: DataSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 11u8, s.num_added, s.buf.view_of())
+}
+
+/// Encoder for the WebAssembly DataCount section (`id = 12`, Bulk Memory).
+@derive(Copy, Eq, Show)
+pub struct DataCountSection {
+    /// Total number of segments in the subsequent `DataSection`.
+    pub count: u32
+}
+
+/// Create a `DataCountSection` with segment `count`.
+@inline(always)
+pub fn DataCountSection.new(count: u32) -> DataCountSection {
+    DataCountSection { count }
+}
+
+/// Encode this `DataCountSection` (id `12`) directly into `out`.
+@inline(always)
+pub fn DataCountSection.encode_into(s: DataCountSection, mut out: std.bytes.Bytes) {
+    out.push_byte(12u8)
+    encode_u32(mut out, u32_leb_size(s.count).to_u32())
+    encode_u32(mut out, s.count)
+}
+
+// ===========================================================================
+// 15. TagSection (id = 13, Exception Handling)
+// ===========================================================================
+
+/// Encoder for the WebAssembly Tag section (`id = 13`, Exception Handling proposal).
+pub struct TagSection {
+    priv buf: std.bytes.Bytes
+    priv num_added: u32
+}
+
+/// Create an empty `TagSection`.
+pub fn TagSection.new() -> TagSection {
+    TagSection.with_capacity(32u64)
+}
+
+/// Create an empty `TagSection` with pre-allocated capacity `cap`.
+pub fn TagSection.with_capacity(cap: u64) -> TagSection {
+    TagSection { buf: std.bytes.Bytes.with_capacity(cap), num_added: 0u32 }
+}
+
+/// Clear this `TagSection` in place for buffer reuse.
+pub fn TagSection.clear(mut s: TagSection) {
+    s.buf.clear()
+    s.num_added = 0u32
+}
+
+/// Number of tags defined in this section.
+@inline(always)
+pub fn TagSection.len(s: TagSection) -> u32 { s.num_added }
+
+/// Return true if no tags have been added.
+@inline(always)
+pub fn TagSection.is_empty(s: TagSection) -> bool { s.num_added == 0u32 }
+
+/// Define a tag with `tag_type`.
+pub fn TagSection.tag(mut s: TagSection, tag_type: TagType) {
+    tag_type.encode_into(mut s.buf)
+    s.num_added += 1u32
+}
+
+/// Encode this `TagSection` (id `13`) directly into `out`.
+pub fn TagSection.encode_into(s: TagSection, mut out: std.bytes.Bytes) {
+    encode_counted_section(mut out, 13u8, s.num_added, s.buf.view_of())
+}
+
+// ===========================================================================
+// 16. Core Module Builder
+// ===========================================================================
+
+/// Top-level WebAssembly 2.0 Core Module binary encoder.
+///
+/// Writes the 8-byte header (`\0asm\x01\0\0\0`) on construction and appends each section
+/// directly into a single contiguous `std.bytes.Bytes` buffer.
+pub struct Module {
+    priv buf: std.bytes.Bytes
+}
+
+/// Create a new `Module` initialized with `\0asm` + version `1`.
+pub fn Module.new() -> Module {
+    Module.with_capacity(256u64)
+}
+
+/// Create a new `Module` pre-allocating at least `cap` bytes.
+pub fn Module.with_capacity(cap: u64) -> Module {
+    let actual_cap: u64 = if cap < 8u64 { 8u64 } else { cap }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(actual_cap)
+    buf.push_bytes(MODULE_HEADER)
+    Module { buf }
+}
+
+/// Reset this `Module` back to the 8-byte header in place without reallocating its buffer.
+pub fn Module.reset(mut m: Module) {
+    m.buf.clear()
+    m.buf.push_bytes(MODULE_HEADER)
+}
+
+/// Reserve at least `additional` extra bytes in this module's buffer.
+@inline(always)
+pub fn Module.reserve(mut m: Module, additional: u64) {
+    m.buf.reserve(additional)
+}
+
+/// Current byte length of the encoded module.
+@inline(always)
+pub fn Module.len(m: Module) -> u64 {
+    m.buf.len()
+}
+
+/// Borrow the encoded WebAssembly module bytes as a zero-copy slice.
+@inline(always)
+pub fn Module.as_slice(m: Module) -> [u8] {
+    m.buf.view_of()
+}
+
+/// Consume the `Module` and return its encoded `.wasm` bytes as `Vec<u8>` with zero extra copy.
+pub fn Module.finish(move m: Module) -> Vec<u8> {
+    match move m {
+        Module { buf } => buf.into_vec(),
+    }
+}
+
+/// Append a raw section (`id`, `u32_leb(payload.len)`, `payload`) to this module.
+pub fn Module.raw_section(mut m: Module, id: SectionId, payload: [u8]) {
+    encode_raw_section(mut m.buf, id.to_u8(), payload)
+}
+
+/// Append a raw section with numeric section identifier `id` (`0..=255`).
+pub fn Module.raw_section_id(mut m: Module, id: u8, payload: [u8]) {
+    encode_raw_section(mut m.buf, id, payload)
+}
+
+/// Append a `CustomSection` (`id = 0`).
+pub fn Module.custom_section(mut m: Module, cs: CustomSection) {
+    cs.encode_into(mut m.buf)
+}
+
+/// Append a custom section (`id = 0`) directly from `name` and borrowed `data`.
+pub fn Module.custom(mut m: Module, name: str, data: [u8]) {
+    encode_custom_section_str(mut m.buf, name, data)
+}
+
+/// Append a custom section (`id = 0`) directly from validated UTF-8 `name_bytes` and `data`.
+pub fn Module.custom_bytes(mut m: Module, name_bytes: [u8], data: [u8]) {
+    encode_custom_section_bytes(mut m.buf, name_bytes, data)
+}
+
+/// Append a `NameSection` (custom `"name"` section).
+pub fn Module.name_section(mut m: Module, ns: NameSection) {
+    ns.encode_into(mut m.buf)
+}
+
+/// Append a `ProducersSection` (custom `"producers"` section).
+pub fn Module.producers_section(mut m: Module, ps: ProducersSection) {
+    ps.encode_into(mut m.buf)
+}
+
+/// Append a `TypeSection` (`id = 1`).
+pub fn Module.type_section(mut m: Module, ts: TypeSection) {
+    ts.encode_into(mut m.buf)
+}
+
+/// Append an `ImportSection` (`id = 2`).
+pub fn Module.import_section(mut m: Module, s: ImportSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `FunctionSection` (`id = 3`).
+pub fn Module.function_section(mut m: Module, s: FunctionSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `TableSection` (`id = 4`).
+pub fn Module.table_section(mut m: Module, s: TableSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `MemorySection` (`id = 5`).
+pub fn Module.memory_section(mut m: Module, s: MemorySection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `GlobalSection` (`id = 6`).
+pub fn Module.global_section(mut m: Module, s: GlobalSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append an `ExportSection` (`id = 7`).
+pub fn Module.export_section(mut m: Module, s: ExportSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `StartSection` (`id = 8`).
+pub fn Module.start_section(mut m: Module, s: StartSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `StartSection` (`id = 8`) for `function_index`.
+pub fn Module.start(mut m: Module, function_index: u32) {
+    StartSection.new(function_index).encode_into(mut m.buf)
+}
+
+/// Append an `ElementSection` (`id = 9`).
+pub fn Module.element_section(mut m: Module, s: ElementSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `DataCountSection` (`id = 12`).
+pub fn Module.data_count_section(mut m: Module, s: DataCountSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `DataCountSection` (`id = 12`) with `count`.
+pub fn Module.data_count(mut m: Module, count: u32) {
+    DataCountSection.new(count).encode_into(mut m.buf)
+}
+
+/// Append a `CodeSection` (`id = 10`).
+pub fn Module.code_section(mut m: Module, s: CodeSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `DataSection` (`id = 11`).
+pub fn Module.data_section(mut m: Module, s: DataSection) {
+    s.encode_into(mut m.buf)
+}
+
+/// Append a `TagSection` (`id = 13`, Exception Handling).
+pub fn Module.tag_section(mut m: Module, s: TagSection) {
+    s.encode_into(mut m.buf)
+}

@@ -1,0 +1,15 @@
+/// Pure Blood WebAssembly 2.0 binary encoder (`wasm_encoder`), mirroring the
+/// section-builder architecture of `bytecodealliance/wasm-tools/crates/wasm-encoder`.
+/// Supports all 13 Core Module sections, `TagSection` (Exception Handling), `NameSection`,
+/// `ProducersSection`, `memory64` / multi-memory `MemArg`, `ConstExpr` (including extended
+/// const), automatic local run-length compression, and the full WebAssembly 2.0 instruction
+/// set (control, reference, parametric, variable, table, bulk-memory, numeric, sign-extension,
+/// saturating float-to-int, and SIMD `v128`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "wasm_encoder"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

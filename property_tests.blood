@@ -1,0 +1,306 @@
+/// Property-based (`std.Tape`) tests and reusable-buffer equivalence proofs for `wasm_encoder`.
+namespace wasm_encoder
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    let a: u32 = tape_u8(mut t).to_u32()
+    let b: u32 = tape_u8(mut t).to_u32()
+    let c: u32 = tape_u8(mut t).to_u32()
+    let d: u32 = tape_u8(mut t).to_u32()
+    a | (b << 8u32) | (c << 16u32) | (d << 24u32)
+}
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    tape_u32(mut t).to_u64() | (tape_u32(mut t).to_u64() << 32u64)
+}
+
+priv fn decode_uleb_u64(bytes: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        acc = acc | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            assert i + 1u64 == bytes.len()
+            return acc
+        }
+        shift += 7u64
+        i += 1u64
+    }
+    assert false
+    0u64
+}
+
+priv fn decode_sleb_i64(bytes: [u8]) -> i64 {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        acc = acc | ((b & 0x7Fu8).to_u64() << shift)
+        shift += 7u64
+        if (b & 0x80u8) == 0u8 {
+            assert i + 1u64 == bytes.len()
+            if shift < 64u64 && (b & 0x40u8) != 0u8 {
+                acc = acc | (0xFFFF_FFFF_FFFF_FFFFu64 << shift)
+            }
+            return acc.to_i64()
+        }
+        i += 1u64
+    }
+    assert false
+    0i64
+}
+
+priv fn pick_valtype(mut t: std.Tape) -> ValType {
+    match t.pick(7u64) {
+        0u64 => .I32,
+        1u64 => .I64,
+        2u64 => .F32,
+        3u64 => .F64,
+        4u64 => .V128,
+        5u64 => .FuncRef,
+        _ => .ExternRef,
+    }
+}
+
+test "property_tape_uleb128_u32_and_u64_roundtrip_and_canonical" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+
+    // Pick bit width across full spectrum (small fast-path, 2-byte fast-path, and full width)
+    let bits32: u32 = t.pick(33u64).to_u32()
+    let v32: u32 = if bits32 == 0u32 {
+        0u32
+    } else if bits32 == 32u32 {
+        tape_u32(mut t)
+    } else {
+        tape_u32(mut t) & ((1u32 << bits32) - 1u32)
+    }
+    encode_u32(mut buf, v32)
+    assert buf.len() == u32_leb_size(v32)
+    assert decode_uleb_u64(buf.view_of()) == v32.to_u64()
+    if buf.len() > 1u64 {
+        // Canonical check: last byte must not be 0x00
+        assert buf.view_of()[buf.len() - 1u64] != 0u8
+    }
+
+    buf.clear()
+    let bits64: u64 = t.pick(65u64)
+    let v64: u64 = if bits64 == 0u64 {
+        0u64
+    } else if bits64 == 64u64 {
+        tape_u64(mut t)
+    } else {
+        tape_u64(mut t) & ((1u64 << bits64) - 1u64)
+    }
+    encode_u64(mut buf, v64)
+    assert buf.len() == u64_leb_size(v64)
+    assert decode_uleb_u64(buf.view_of()) == v64
+    if buf.len() > 1u64 {
+        assert buf.view_of()[buf.len() - 1u64] != 0u8
+    }
+}
+
+test "property_tape_sleb128_i32_and_i64_roundtrip_and_minimal" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+
+    let raw32: i32 = tape_u32(mut t).to_i32()
+    let shift32: i32 = t.pick(32u64).to_i32()
+    let v32: i32 = raw32 >> shift32
+    encode_i32(mut buf, v32)
+    assert buf.len() >= 1u64 && buf.len() <= 5u64
+    assert decode_sleb_i64(buf.view_of()) == v32.to_i64()
+
+    buf.clear()
+    let raw64: i64 = tape_u64(mut t).to_i64()
+    let shift64: i64 = t.pick(64u64).to_i64()
+    let v64: i64 = raw64 >> shift64
+    encode_i64(mut buf, v64)
+    assert buf.len() >= 1u64 && buf.len() <= 10u64
+    assert decode_sleb_i64(buf.view_of()) == v64
+}
+
+test "property_tape_function_locals_compression_equivalence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(32u64)
+    let flat: Vec<ValType> = Vec.with_capacity<ValType>(n)
+    let i: u64 = 0u64
+    while i < n {
+        flat.push(pick_valtype(mut t))
+        i += 1u64
+    }
+
+    let grouped: Vec<(u32, ValType)> = Vec.with_capacity<(u32, ValType)>(n)
+    let j: u64 = 0u64
+    while j < n {
+        let vt: ValType = flat[j]
+        let gl: u64 = grouped.len()
+        if gl > 0u64 && grouped[gl - 1u64].1 == vt {
+            let prev_cnt: u32 = grouped[gl - 1u64].0
+            grouped[gl - 1u64] = (prev_cnt + 1u32, vt)
+        } else {
+            grouped.push((1u32, vt))
+        }
+        j += 1u64
+    }
+
+    let f_auto: Function = Function.new_with_locals_types(flat.view_of())
+    let f_expl: Function = Function.new(grouped.view_of())
+    let b1: [u8] = f_auto.as_raw_body()
+    let b2: [u8] = f_expl.as_raw_body()
+    assert b1.len() == b2.len()
+    let k: u64 = 0u64
+    while k < b1.len() {
+        assert b1[k] == b2[k]
+        k += 1u64
+    }
+}
+
+test "property_tape_random_modules_and_buffer_reuse_identity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let num_funcs: u32 = 1u32 + t.pick(6u64).to_u32()
+    let num_insns: u32 = 1u32 + t.pick(24u64).to_u32()
+
+    // Reusable builders vs fresh builders must produce bit-for-bit identical .wasm output
+    let mod_reuse: Module = Module.with_capacity(512u64)
+    let types_r: TypeSection = TypeSection.new()
+    let funcs_r: FunctionSection = FunctionSection.new()
+    let code_r: CodeSection = CodeSection.new()
+    let fn_r: Function = Function.empty()
+
+    // First populate garbage then reset/clear to verify clean reuse
+    types_r.function([.F64], [.F64])
+    funcs_r.function(0u32)
+    fn_r.i64_const(123456i64)
+    fn_r.end()
+    code_r.function(fn_r)
+    mod_reuse.type_section(types_r)
+    mod_reuse.function_section(funcs_r)
+    mod_reuse.code_section(code_r)
+
+    mod_reuse.reset()
+    types_r.clear()
+    funcs_r.clear()
+    code_r.clear()
+
+    let mod_fresh: Module = Module.new()
+    let types_f: TypeSection = TypeSection.new()
+    let funcs_f: FunctionSection = FunctionSection.new()
+    let code_f: CodeSection = CodeSection.new()
+
+    types_r.function([.I32, .I32], [.I32])
+    types_f.function([.I32, .I32], [.I32])
+
+    let fi: u32 = 0u32
+    while fi < num_funcs {
+        funcs_r.function(0u32)
+        funcs_f.function(0u32)
+
+        fn_r.reset_with_locals_types([.I32, .I32, .I64])
+        let fn_f: Function = Function.new_with_locals_types([.I32, .I32, .I64])
+
+        let k: u32 = 0u32
+        while k < num_insns {
+            let op: u64 = t.pick(8u64)
+            if op == 0u64 {
+                let c: i32 = tape_u32(mut t).to_i32()
+                fn_r.i32_const(c)
+                fn_f.i32_const(c)
+                fn_r.drop()
+                fn_f.drop()
+            } else if op == 1u64 {
+                fn_r.local_get(0u32); fn_r.local_get(1u32); fn_r.i32_add(); fn_r.local_set(2u32)
+                fn_f.local_get(0u32); fn_f.local_get(1u32); fn_f.i32_add(); fn_f.local_set(2u32)
+            } else if op == 2u64 {
+                fn_r.local_get(0u32); fn_r.local_get(1u32); fn_r.i32_xor(); fn_r.local_set(3u32)
+                fn_f.local_get(0u32); fn_f.local_get(1u32); fn_f.i32_xor(); fn_f.local_set(3u32)
+            } else if op == 3u64 {
+                let off: u64 = t.pick(4096u64)
+                let ma: MemArg = MemArg.new(off, 2u32)
+                fn_r.local_get(0u32); fn_r.i32_load(ma); fn_r.drop()
+                fn_f.local_get(0u32); fn_f.i32_load(ma); fn_f.drop()
+            } else if op == 4u64 {
+                let c64: i64 = tape_u64(mut t).to_i64()
+                fn_r.i64_const(c64); fn_r.local_set(4u32)
+                fn_f.i64_const(c64); fn_f.local_set(4u32)
+            } else if op == 5u64 {
+                fn_r.nop()
+                fn_f.nop()
+            } else if op == 6u64 {
+                fn_r.local_get(2u32); fn_r.i32_extend8_s(); fn_r.local_set(2u32)
+                fn_f.local_get(2u32); fn_f.i32_extend8_s(); fn_f.local_set(2u32)
+            } else {
+                fn_r.local_get(0u32); fn_r.local_get(1u32); fn_r.i32_mul(); fn_r.local_set(2u32)
+                fn_f.local_get(0u32); fn_f.local_get(1u32); fn_f.i32_mul(); fn_f.local_set(2u32)
+            }
+            k += 1u32
+        }
+
+        fn_r.local_get(2u32)
+        fn_r.end()
+        fn_f.local_get(2u32)
+        fn_f.end()
+
+        code_r.function(fn_r)
+        code_f.function(fn_f)
+        fi += 1u32
+    }
+
+    mod_reuse.type_section(types_r)
+    mod_reuse.function_section(funcs_r)
+    mod_reuse.code_section(code_r)
+
+    mod_fresh.type_section(types_f)
+    mod_fresh.function_section(funcs_f)
+    mod_fresh.code_section(code_f)
+
+    let a: [u8] = mod_reuse.as_slice()
+    let b: [u8] = mod_fresh.as_slice()
+    assert a.len() == b.len()
+    let idx: u64 = 0u64
+    while idx < a.len() {
+        assert a[idx] == b[idx]
+        idx += 1u64
+    }
+    assert verify_wasm_module_structure(a) == 3u32
+}
+
+test "reusable_const_expr_and_sections_clear" {
+    let ce: ConstExpr = ConstExpr.i32_const(100i32)
+    ce.clear()
+    ce.push_i32_const(7i32)
+    let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+    ce.encode_into(mut out1)
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    ConstExpr.i32_const(7i32).encode_into(mut out2)
+    assert out1.len() == out2.len()
+    let i: u64 = 0u64
+    while i < out1.len() {
+        assert out1.view_of()[i] == out2.view_of()[i]
+        i += 1u64
+    }
+
+    let imp: ImportSection = ImportSection.new()
+    imp.import("m", "f", .Function(0u32))
+    assert imp.len() == 1u32
+    imp.clear()
+    assert imp.is_empty()
+
+    let exp: ExportSection = ExportSection.new()
+    exp.export("e", .Func, 0u32)
+    assert exp.len() == 1u32
+    exp.clear()
+    assert exp.is_empty()
+
+    let ns: NameSection = NameSection.new()
+    ns.module("x")
+    assert !ns.is_empty()
+    ns.clear()
+    assert ns.is_empty()
+}
