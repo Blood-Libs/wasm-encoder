@@ -23,3 +23,6 @@
 - `leb128.blood` (303 LOC, 19 pub fn, 4 pub types)
 - `sections.blood` (1300 LOC, 2 pub fn, 20 pub types)
 - `types.blood` (934 LOC, 0 pub fn, 19 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
