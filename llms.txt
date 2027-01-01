@@ -1,0 +1,25 @@
+# wasm-encoder (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WebAssembly 2.0 binary module encoder covering all 13 sections, 300+ instructions (Control/Memory/Numeric/Bulk/SIMD v128), Name/Producers sections & fast LEB128
+
+- Version: v0.1.0
+- Package name: wasm_encoder
+- Install: `blood pkg add github:Blood-Libs/wasm-encoder@v0.1.0 --name wasm_encoder`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/wasm-encoder
+- Docs: https://blood-libs.github.io/wasm-encoder/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.347 ms vs Rust 0.605 ms (1.74x Rust/Blood)
+- WASM32: Blood 0.549 ms vs Rust 0.965 ms
+- Native ELF: Blood 452.3 KiB vs Rust 348.1 KiB (+30%)
+- Peak RSS: Blood 1940 KiB vs Rust 2136 KiB (-9%)
+
+## Modules (4 source files, 6266 LOC, 21 pub fn)
+- `instructions.blood` (2176 LOC, 0 pub fn, 2 pub types)
+- `leb128.blood` (303 LOC, 19 pub fn, 4 pub types)
+- `sections.blood` (1300 LOC, 2 pub fn, 20 pub types)
+- `types.blood` (934 LOC, 0 pub fn, 19 pub types)
